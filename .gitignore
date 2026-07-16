@@ -1,0 +1,68 @@
+## ---------- CMake build output ----------
+/build/
+/out/
+/cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Testing/
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+
+## ---------- vcpkg ----------
+# If vcpkg is a submodule or you install it fresh via the bootstrap
+# script, ignore its build artifacts and installed packages -- these
+# regenerate from vcpkg.json (manifest mode) on any machine.
+/vcpkg_installed/
+/vcpkg/buildtrees/
+/vcpkg/packages/
+/vcpkg/downloads/
+/vcpkg/installed/
+
+## ---------- Compiled binaries / objects ----------
+*.obj
+*.o
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.idb
+
+## ---------- Compiled shaders ----------
+# Only ignore these if your build step regenerates .spv from
+# .vert/.frag/.comp automatically. If you ever hand-tweak a .spv
+# directly (rare), remove this line.
+*.spv
+
+## ---------- Visual Studio Build Tools / MSVC ----------
+*.sdf
+*.opensdf
+*.suo
+*.VC.db
+*.VC.VC.opendb
+.vs/
+
+## ---------- VS Code ----------
+# Keep shared settings, ignore machine-specific ones.
+.vscode/*
+!.vscode/settings.json
+!.vscode/launch.json
+!.vscode/c_cpp_properties.json
+!.vscode/cmake-kits.json
+
+## ---------- OS junk ----------
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+.AppleDouble
+.LSOverride
+
+## ---------- Logs / misc ----------
+*.log
+*.tmp

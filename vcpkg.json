@@ -1,0 +1,6 @@
+{
+  "name": "spirit",
+  "version": "0.1.0",
+  "description": "Spirit game engine - multi-platform, multi-backend renderer",
+  "dependencies": []
+}
