@@ -1,4 +1,5 @@
-#include "..\include\spirit\platform.h"
+#include "../include/spirit/platform.h"
+#include "../include/spirit/renderer.h"
 #include <stdio.h>
 
 int main(void) {
@@ -26,6 +27,24 @@ int main(void) {
         return 1;
     }
 
+    const RendererAPI* renderer = renderer_get_api(RENDERER_BACKEND_VULKAN);
+    if (!renderer->init(platform)) {
+        fprintf(stderr, "Failed to initialize Vulkan renderer\n");
+        platform->destroy_window(window);
+        platform->shutdown();
+        return 1;
+    }
+
+    RendererSurface* surface = renderer->create_surface(window);
+    if (!surface) {
+        fprintf(stderr, "Failed to create Vulkan surface (instance/device selection failed)\n");
+        renderer->shutdown();
+        platform->destroy_window(window);
+        platform->shutdown();
+        return 1;
+    }
+
+    printf("Vulkan instance, device, and surface created successfully.\n");
     printf("Window created. Press ESCAPE or close the window to exit.\n");
 
     while (!platform->window_should_close(window)) {
@@ -35,10 +54,16 @@ int main(void) {
             platform->set_window_should_close(window, true);
         }
 
-        /* No rendering yet -- this loop only proves the platform
-           layer, window, and message pump work end to end. */
-        platform->sleep_ms(16); /* crude frame pacing until we have vsync/present */
+        /* begin_frame/end_frame aren't implemented yet -- swapchain
+           and the rest of the frame loop come next. This loop is
+           currently only proving instance/device/surface creation
+           succeeded and the window/message pump still works. */
+        platform->sleep_ms(16);
     }
+
+    renderer->wait_idle();
+    renderer->destroy_surface(surface);
+    renderer->shutdown();
 
     platform->destroy_window(window);
     platform->shutdown();

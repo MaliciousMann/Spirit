@@ -1,0 +1,162 @@
+#ifndef SPIRIT_RENDERER_H
+#define SPIRIT_RENDERER_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "spirit/platform.h"
+
+/* ============================================================
+   Renderer Hardware Interface (RHI) interface
+   ------------------------------------------------------------
+   No implementation lives here. Each supported graphics API
+   provides its own .c file (renderer_vulkan.c, renderer_opengl.c,
+   renderer_d3d12.c) that fills in a RendererAPI struct with real
+   function pointers.
+
+   DESIGN NOTE: this interface is intentionally shaped around
+   Vulkan's explicit model (command lists, explicit pipeline
+   objects, explicit frame boundaries) since Vulkan is the primary
+   target. Backends for less-explicit APIs (OpenGL) must simulate
+   these concepts internally rather than this interface being
+   watered down to their level -- that would throw away the
+   control/performance reasons Vulkan was chosen as primary.
+
+   SCOPE: this first pass only covers what's needed to get a
+   triangle rendering: surfaces/swapchains, vertex buffers, shader
+   modules, pipelines, and a basic draw command list. Textures,
+   uniform/descriptor bindings, depth buffers, and multi-pass
+   rendering are deliberately deferred to a later revision.
+   ============================================================ */
+
+/* ---------- Supporting types ---------- */
+
+typedef enum {
+    RENDERER_BACKEND_VULKAN = 0,
+    RENDERER_BACKEND_OPENGL,
+    RENDERER_BACKEND_D3D12,
+} RendererBackend;
+
+typedef enum {
+    BUFFER_USAGE_VERTEX,
+    BUFFER_USAGE_INDEX,
+    /* BUFFER_USAGE_UNIFORM -- added once descriptor/uniform support lands */
+} BufferUsage;
+
+typedef enum {
+    SHADER_STAGE_VERTEX,
+    SHADER_STAGE_FRAGMENT,
+} ShaderStage;
+
+/* Vertex attribute formats. Named after their shape, not any one
+   API's enum, since this list has to make sense for Vulkan, GL,
+   and D3D12 alike. */
+typedef enum {
+    VERTEX_FORMAT_FLOAT1,
+    VERTEX_FORMAT_FLOAT2,
+    VERTEX_FORMAT_FLOAT3,
+    VERTEX_FORMAT_FLOAT4,
+} VertexFormat;
+
+typedef struct {
+    uint32_t     location;   /* matches `layout(location = N)` in the shader */
+    VertexFormat format;
+    uint32_t     offset;     /* byte offset within one vertex struct */
+} VertexAttribute;
+
+typedef struct {
+    uint32_t               stride;      /* size of one vertex, in bytes */
+    const VertexAttribute* attributes;
+    uint32_t                attribute_count;
+} VertexLayout;
+
+typedef struct {
+    BufferUsage usage;
+    size_t      size;
+    const void* initial_data; /* NULL if uploaded later via update_buffer */
+} BufferCreateInfo;
+
+typedef struct {
+    ShaderStage     stage;
+    const uint32_t* spirv_code; /* SPIR-V words, as produced by glslc */
+    size_t          spirv_size; /* size in bytes */
+} ShaderModuleCreateInfo;
+
+/* Opaque handles. Only the backend implementation (Vulkan/GL/D3D12)
+   knows the real contents. The rest of the engine treats these as
+   IDs with a pointer's shape -- same pattern as PlatformWindow. */
+typedef struct RendererSurface      RendererSurface;
+typedef struct RendererBuffer       RendererBuffer;
+typedef struct RendererShaderModule RendererShaderModule;
+typedef struct RendererPipeline     RendererPipeline;
+typedef struct RendererCommandList  RendererCommandList;
+
+typedef struct {
+    RendererShaderModule* vertex_shader;
+    RendererShaderModule* fragment_shader;
+    VertexLayout          vertex_layout;
+} PipelineCreateInfo;
+
+/* ---------- The interface itself ---------- */
+
+typedef struct RendererAPI {
+    /* --- lifecycle ---
+       init() sets up API-global state (Vulkan instance + physical/
+       logical device selection, or GL context creation, etc). Not
+       tied to any one window -- call create_surface per window
+       afterward. */
+    bool  (*init)(const PlatformAPI* platform);
+    void  (*shutdown)(void);
+    void  (*wait_idle)(void); /* block until the GPU is done with all
+                                  in-flight work -- call before shutdown
+                                  and before destroying resources still
+                                  in use by a pending frame */
+
+    /* --- surface / swapchain ---
+       One surface per window that wants to render. Tied to the
+       platform layer's PlatformWindow via its native handles. */
+    RendererSurface* (*create_surface)(PlatformWindow* window);
+    void             (*destroy_surface)(RendererSurface* surface);
+    void             (*resize_surface)(RendererSurface* surface, int width, int height);
+
+    /* --- resources --- */
+    RendererBuffer* (*create_buffer)(const BufferCreateInfo* info);
+    void            (*destroy_buffer)(RendererBuffer* buffer);
+    void            (*update_buffer)(RendererBuffer* buffer, const void* data, size_t size, size_t offset);
+
+    RendererShaderModule* (*create_shader_module)(const ShaderModuleCreateInfo* info);
+    void                  (*destroy_shader_module)(RendererShaderModule* shader);
+
+    RendererPipeline* (*create_pipeline)(const PipelineCreateInfo* info);
+    void              (*destroy_pipeline)(RendererPipeline* pipeline);
+
+    /* --- frame lifecycle ---
+       begin_frame acquires the next swapchain image and returns a
+       command list ready for recording. end_frame submits the
+       recorded commands and presents. If the window was resized
+       (or the swapchain is otherwise out of date), begin_frame
+       returns NULL -- caller should call resize_surface and retry
+       next frame rather than treating it as a fatal error. */
+    RendererCommandList* (*begin_frame)(RendererSurface* surface);
+    void                  (*end_frame)(RendererSurface* surface, RendererCommandList* cmd);
+
+    /* --- command recording ---
+       All of these record into the command list returned by
+       begin_frame; nothing here executes immediately. */
+    void (*cmd_set_viewport)(RendererCommandList* cmd, float x, float y, float width, float height);
+    void (*cmd_bind_pipeline)(RendererCommandList* cmd, RendererPipeline* pipeline);
+    void (*cmd_bind_vertex_buffer)(RendererCommandList* cmd, RendererBuffer* buffer);
+    void (*cmd_bind_index_buffer)(RendererCommandList* cmd, RendererBuffer* buffer);
+    void (*cmd_draw)(RendererCommandList* cmd, uint32_t vertex_count, uint32_t first_vertex);
+    void (*cmd_draw_indexed)(RendererCommandList* cmd, uint32_t index_count, uint32_t first_index);
+
+} RendererAPI;
+
+/* Each renderer_<backend>.c file implements exactly one of these.
+   Which one is compiled in is controlled by the SPIRIT_RENDERER_*
+   CMake options; renderer_get_api() returns whichever backend the
+   engine was built with (or was selected, once multiple backends
+   are compiled in side by side). */
+const RendererAPI* renderer_get_api(RendererBackend backend);
+
+#endif /* SPIRIT_RENDERER_H */
