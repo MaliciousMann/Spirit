@@ -5,7 +5,8 @@
     {
       "name": "windows-base",
       "hidden": true,
-      "generator": "Ninja",
+      "generator": "Visual Studio 18 2026",
+      "architecture": "x64",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
@@ -17,30 +18,23 @@
       }
     },
     {
-      "name": "windows-debug",
-      "displayName": "Windows Debug",
-      "inherits": "windows-base",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
-      }
-    },
-    {
-      "name": "windows-release",
-      "displayName": "Windows Release",
-      "inherits": "windows-base",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
-      }
+      "name": "windows",
+      "displayName": "Windows (MSVC)",
+      "inherits": "windows-base"
     }
   ],
   "buildPresets": [
     {
       "name": "windows-debug",
-      "configurePreset": "windows-debug"
+      "displayName": "Windows Debug",
+      "configurePreset": "windows",
+      "configuration": "Debug"
     },
     {
       "name": "windows-release",
-      "configurePreset": "windows-release"
+      "displayName": "Windows Release",
+      "configurePreset": "windows",
+      "configuration": "Release"
     }
   ]
 }
