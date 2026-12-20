@@ -38,8 +38,14 @@ static bool              g_device_ready = false;
 struct RendererSurface {
     VkSurfaceKHR    surface;
     PlatformWindow* window;
-    /* swapchain, image views, framebuffers, sync objects --
-       added in the next step */
+
+    VkSwapchainKHR swapchain;
+    VkFormat       image_format;
+    VkExtent2D     extent;
+
+    uint32_t      image_count;
+    VkImage*      images;      /* owned by the swapchain, not freed individually */
+    VkImageView*  image_views; /* owned by us, must be destroyed individually */
 };
 
 #ifndef NDEBUG
@@ -347,6 +353,198 @@ static bool create_logical_device(void) {
     return true;
 }
 
+/* ---------- swapchain ---------- */
+
+typedef struct {
+    VkSurfaceCapabilitiesKHR capabilities;
+    VkSurfaceFormatKHR*      formats;
+    uint32_t                 format_count;
+    VkPresentModeKHR*        present_modes;
+    uint32_t                 present_mode_count;
+} SwapchainSupportDetails;
+
+static SwapchainSupportDetails query_swapchain_support(VkSurfaceKHR surface) {
+    SwapchainSupportDetails details;
+    memset(&details, 0, sizeof(details));
+
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_physical_device, surface, &details.capabilities);
+
+    vkGetPhysicalDeviceSurfaceFormatsKHR(g_physical_device, surface, &details.format_count, NULL);
+    if (details.format_count > 0) {
+        details.formats = (VkSurfaceFormatKHR*)malloc(sizeof(VkSurfaceFormatKHR) * details.format_count);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(g_physical_device, surface, &details.format_count, details.formats);
+    }
+
+    vkGetPhysicalDeviceSurfacePresentModesKHR(g_physical_device, surface, &details.present_mode_count, NULL);
+    if (details.present_mode_count > 0) {
+        details.present_modes = (VkPresentModeKHR*)malloc(sizeof(VkPresentModeKHR) * details.present_mode_count);
+        vkGetPhysicalDeviceSurfacePresentModesKHR(g_physical_device, surface, &details.present_mode_count, details.present_modes);
+    }
+
+    return details;
+}
+
+static void free_swapchain_support(SwapchainSupportDetails* details) {
+    free(details->formats);
+    free(details->present_modes);
+}
+
+static VkSurfaceFormatKHR choose_surface_format(const SwapchainSupportDetails* details) {
+    for (uint32_t i = 0; i < details->format_count; i++) {
+        if (details->formats[i].format == VK_FORMAT_B8G8R8A8_SRGB &&
+            details->formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            return details->formats[i];
+        }
+    }
+    /* Fall back to whatever the driver listed first rather than
+       failing outright -- still correct, just not our preferred
+       sRGB format. */
+    return details->formats[0];
+}
+
+static VkPresentModeKHR choose_present_mode(const SwapchainSupportDetails* details) {
+    for (uint32_t i = 0; i < details->present_mode_count; i++) {
+        if (details->present_modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) {
+            return details->present_modes[i]; /* low-latency triple buffering, if available */
+        }
+    }
+    return VK_PRESENT_MODE_FIFO_KHR; /* guaranteed available by the spec -- standard vsync */
+}
+
+static VkExtent2D choose_extent(const VkSurfaceCapabilitiesKHR* capabilities, int window_width, int window_height) {
+    /* If currentExtent isn't the special "surface size follows
+       window" sentinel, the surface dictates its own size and we
+       must match it exactly. */
+    if (capabilities->currentExtent.width != UINT32_MAX) {
+        return capabilities->currentExtent;
+    }
+
+    VkExtent2D extent;
+    extent.width = (uint32_t)window_width;
+    extent.height = (uint32_t)window_height;
+
+    if (extent.width < capabilities->minImageExtent.width) extent.width = capabilities->minImageExtent.width;
+    if (extent.width > capabilities->maxImageExtent.width) extent.width = capabilities->maxImageExtent.width;
+    if (extent.height < capabilities->minImageExtent.height) extent.height = capabilities->minImageExtent.height;
+    if (extent.height > capabilities->maxImageExtent.height) extent.height = capabilities->maxImageExtent.height;
+
+    return extent;
+}
+
+static bool create_swapchain(RendererSurface* rs, int window_width, int window_height) {
+    SwapchainSupportDetails support = query_swapchain_support(rs->surface);
+    if (support.format_count == 0 || support.present_mode_count == 0) {
+        fprintf(stderr, "[vulkan] Surface has no supported formats or present modes.\n");
+        free_swapchain_support(&support);
+        return false;
+    }
+
+    VkSurfaceFormatKHR surface_format = choose_surface_format(&support);
+    VkPresentModeKHR   present_mode   = choose_present_mode(&support);
+    VkExtent2D         extent         = choose_extent(&support.capabilities, window_width, window_height);
+
+    /* Request one more image than the minimum to avoid stalling on
+       the driver while it's still working on the previous image.
+       Clamp to maxImageCount, where 0 means "no upper limit". */
+    uint32_t image_count = support.capabilities.minImageCount + 1;
+    if (support.capabilities.maxImageCount > 0 && image_count > support.capabilities.maxImageCount) {
+        image_count = support.capabilities.maxImageCount;
+    }
+
+    VkSwapchainCreateInfoKHR create_info;
+    memset(&create_info, 0, sizeof(create_info));
+    create_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    create_info.surface = rs->surface;
+    create_info.minImageCount = image_count;
+    create_info.imageFormat = surface_format.format;
+    create_info.imageColorSpace = surface_format.colorSpace;
+    create_info.imageExtent = extent;
+    create_info.imageArrayLayers = 1;
+    create_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+    uint32_t queue_family_indices[2] = { g_graphics_family, g_present_family };
+    if (g_graphics_family != g_present_family) {
+        /* Graphics and present are different queue families -- images
+           must be shared across both without explicit ownership
+           transfers. Simpler and correct, at a small perf cost versus
+           VK_SHARING_MODE_EXCLUSIVE; fine for now since most hardware
+           has graphics and present on the same family anyway. */
+        create_info.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+        create_info.queueFamilyIndexCount = 2;
+        create_info.pQueueFamilyIndices = queue_family_indices;
+    } else {
+        create_info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
+
+    create_info.preTransform = support.capabilities.currentTransform;
+    create_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    create_info.presentMode = present_mode;
+    create_info.clipped = VK_TRUE;
+    create_info.oldSwapchain = VK_NULL_HANDLE;
+
+    VkResult result = vkCreateSwapchainKHR(g_device, &create_info, NULL, &rs->swapchain);
+    free_swapchain_support(&support);
+
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkCreateSwapchainKHR failed (VkResult = %d)\n", result);
+        return false;
+    }
+
+    rs->image_format = surface_format.format;
+    rs->extent = extent;
+
+    vkGetSwapchainImagesKHR(g_device, rs->swapchain, &rs->image_count, NULL);
+    rs->images = (VkImage*)malloc(sizeof(VkImage) * rs->image_count);
+    vkGetSwapchainImagesKHR(g_device, rs->swapchain, &rs->image_count, rs->images);
+
+    rs->image_views = (VkImageView*)malloc(sizeof(VkImageView) * rs->image_count);
+    for (uint32_t i = 0; i < rs->image_count; i++) {
+        VkImageViewCreateInfo view_info;
+        memset(&view_info, 0, sizeof(view_info));
+        view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        view_info.image = rs->images[i];
+        view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view_info.format = rs->image_format;
+        view_info.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+        view_info.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+        view_info.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+        view_info.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+        view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        view_info.subresourceRange.baseMipLevel = 0;
+        view_info.subresourceRange.levelCount = 1;
+        view_info.subresourceRange.baseArrayLayer = 0;
+        view_info.subresourceRange.layerCount = 1;
+
+        if (vkCreateImageView(g_device, &view_info, NULL, &rs->image_views[i]) != VK_SUCCESS) {
+            fprintf(stderr, "[vulkan] vkCreateImageView failed for swapchain image %u\n", i);
+            return false;
+        }
+    }
+
+    printf("[vulkan] Swapchain created: %u images, format=%d, extent=%ux%u\n",
+       rs->image_count, (int)rs->image_format, rs->extent.width, rs->extent.height);
+
+    return true;
+}
+
+static void destroy_swapchain(RendererSurface* rs) {
+    if (rs->image_views) {
+        for (uint32_t i = 0; i < rs->image_count; i++) {
+            vkDestroyImageView(g_device, rs->image_views[i], NULL);
+        }
+        free(rs->image_views);
+        rs->image_views = NULL;
+    }
+    free(rs->images);
+    rs->images = NULL;
+    rs->image_count = 0;
+
+    if (rs->swapchain != VK_NULL_HANDLE) {
+        vkDestroySwapchainKHR(g_device, rs->swapchain, NULL);
+        rs->swapchain = VK_NULL_HANDLE;
+    }
+}
+
 /* ---------- RendererAPI: lifecycle ---------- */
 
 static bool vulkan_init(const PlatformAPI* platform) {
@@ -410,15 +608,25 @@ static RendererSurface* vulkan_create_surface(PlatformWindow* window) {
     }
 
     RendererSurface* rs = (RendererSurface*)malloc(sizeof(RendererSurface));
+    memset(rs, 0, sizeof(RendererSurface));
     rs->surface = surface;
     rs->window = window;
-    /* TODO next step: swapchain, image views, render pass,
-       framebuffers, and sync objects get created here too. */
+
+    int width, height;
+    g_platform->get_framebuffer_size(window, &width, &height);
+
+    if (!create_swapchain(rs, width, height)) {
+        vkDestroySurfaceKHR(g_instance, surface, NULL);
+        free(rs);
+        return NULL;
+    }
+
     return rs;
 }
 
 static void vulkan_destroy_surface(RendererSurface* surface) {
     if (!surface) return;
+    destroy_swapchain(surface);
     vkDestroySurfaceKHR(g_instance, surface->surface, NULL);
     free(surface);
 }
@@ -430,8 +638,24 @@ static void vulkan_destroy_surface(RendererSurface* surface) {
    begin_frame/end_frame + cmd_* recording logic. */
 
 static void vulkan_resize_surface(RendererSurface* surface, int width, int height) {
-    (void)surface; (void)width; (void)height;
-    fprintf(stderr, "[vulkan] resize_surface: not yet implemented.\n");
+    if (!surface) return;
+
+    /* width/height can legitimately be 0 while a window is minimized;
+       Vulkan doesn't allow creating a swapchain with a zero extent,
+       so just tear down and wait until a real resize/restore comes
+       in with nonzero dimensions. */
+    if (width == 0 || height == 0) {
+        vkDeviceWaitIdle(g_device);
+        destroy_swapchain(surface);
+        return;
+    }
+
+    vkDeviceWaitIdle(g_device); /* ensure nothing is still using the old swapchain's images */
+    destroy_swapchain(surface);
+
+    if (!create_swapchain(surface, width, height)) {
+        fprintf(stderr, "[vulkan] Failed to recreate swapchain after resize.\n");
+    }
 }
 
 static RendererBuffer* vulkan_create_buffer(const BufferCreateInfo* info) {
