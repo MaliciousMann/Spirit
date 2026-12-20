@@ -35,6 +35,13 @@ static uint32_t         g_graphics_family = UINT32_MAX;
 static uint32_t         g_present_family = UINT32_MAX;
 static bool              g_device_ready = false;
 
+/* One render pass shared by every surface. Pipelines are created
+   against it, and Vulkan only requires compatibility (matching
+   attachment formats), so all windows must use the same swapchain
+   format. Created lazily once the first swapchain format is known. */
+static VkRenderPass g_render_pass = VK_NULL_HANDLE;
+static VkFormat     g_render_pass_format = VK_FORMAT_UNDEFINED;
+
 struct RendererSurface {
     VkSurfaceKHR    surface;
     PlatformWindow* window;
@@ -46,6 +53,8 @@ struct RendererSurface {
     uint32_t      image_count;
     VkImage*      images;      /* owned by the swapchain, not freed individually */
     VkImageView*  image_views; /* owned by us, must be destroyed individually */
+
+    VkFramebuffer* framebuffers; /* one per swapchain image, wrapping its image view */
 };
 
 #ifndef NDEBUG
@@ -431,6 +440,96 @@ static VkExtent2D choose_extent(const VkSurfaceCapabilitiesKHR* capabilities, in
     return extent;
 }
 
+/* ---------- render pass + framebuffers ---------- */
+
+static bool ensure_render_pass(VkFormat format) {
+    if (g_render_pass != VK_NULL_HANDLE) {
+        if (format != g_render_pass_format) {
+            fprintf(stderr, "[vulkan] Warning: this surface's swapchain format (%d) differs from the shared "
+                            "render pass format (%d). Pipelines may be incompatible with this surface.\n",
+                    (int)format, (int)g_render_pass_format);
+        }
+        return true;
+    }
+
+    VkAttachmentDescription color_attachment;
+    memset(&color_attachment, 0, sizeof(color_attachment));
+    color_attachment.format = format;
+    color_attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;       /* clear to a color at frame start */
+    color_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;     /* keep the result so it can be presented */
+    color_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color_attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    color_attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;  /* contents are cleared anyway */
+    color_attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; /* ready for the presentation engine */
+
+    VkAttachmentReference color_ref;
+    memset(&color_ref, 0, sizeof(color_ref));
+    color_ref.attachment = 0; /* index into the attachment array, not a shader location */
+    color_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkSubpassDescription subpass;
+    memset(&subpass, 0, sizeof(subpass));
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &color_ref;
+
+    /* Without this, the implicit transition at the start of the pass
+       could happen before the swapchain image is actually acquired.
+       This makes the pass wait until the color-output stage, which is
+       the same stage our image-available semaphore will wait on later. */
+    VkSubpassDependency dependency;
+    memset(&dependency, 0, sizeof(dependency));
+    dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependency.dstSubpass = 0;
+    dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependency.srcAccessMask = 0;
+    dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+    VkRenderPassCreateInfo create_info;
+    memset(&create_info, 0, sizeof(create_info));
+    create_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    create_info.attachmentCount = 1;
+    create_info.pAttachments = &color_attachment;
+    create_info.subpassCount = 1;
+    create_info.pSubpasses = &subpass;
+    create_info.dependencyCount = 1;
+    create_info.pDependencies = &dependency;
+
+    VkResult result = vkCreateRenderPass(g_device, &create_info, NULL, &g_render_pass);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkCreateRenderPass failed (VkResult = %d)\n", result);
+        g_render_pass = VK_NULL_HANDLE;
+        return false;
+    }
+
+    g_render_pass_format = format;
+    return true;
+}
+
+static bool create_framebuffers(RendererSurface* rs) {
+    rs->framebuffers = (VkFramebuffer*)calloc(rs->image_count, sizeof(VkFramebuffer));
+
+    for (uint32_t i = 0; i < rs->image_count; i++) {
+        VkFramebufferCreateInfo info;
+        memset(&info, 0, sizeof(info));
+        info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        info.renderPass = g_render_pass;
+        info.attachmentCount = 1;
+        info.pAttachments = &rs->image_views[i];
+        info.width = rs->extent.width;
+        info.height = rs->extent.height;
+        info.layers = 1;
+
+        if (vkCreateFramebuffer(g_device, &info, NULL, &rs->framebuffers[i]) != VK_SUCCESS) {
+            fprintf(stderr, "[vulkan] vkCreateFramebuffer failed for swapchain image %u\n", i);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool create_swapchain(RendererSurface* rs, int window_width, int window_height) {
     SwapchainSupportDetails support = query_swapchain_support(rs->surface);
     if (support.format_count == 0 || support.present_mode_count == 0) {
@@ -497,7 +596,7 @@ static bool create_swapchain(RendererSurface* rs, int window_width, int window_h
     rs->images = (VkImage*)malloc(sizeof(VkImage) * rs->image_count);
     vkGetSwapchainImagesKHR(g_device, rs->swapchain, &rs->image_count, rs->images);
 
-    rs->image_views = (VkImageView*)malloc(sizeof(VkImageView) * rs->image_count);
+    rs->image_views = (VkImageView*)calloc(rs->image_count, sizeof(VkImageView));
     for (uint32_t i = 0; i < rs->image_count; i++) {
         VkImageViewCreateInfo view_info;
         memset(&view_info, 0, sizeof(view_info));
@@ -521,13 +620,28 @@ static bool create_swapchain(RendererSurface* rs, int window_width, int window_h
         }
     }
 
-    printf("[vulkan] Swapchain created: %u images, format=%d, extent=%ux%u\n",
-       rs->image_count, (int)rs->image_format, rs->extent.width, rs->extent.height);
+    if (!ensure_render_pass(rs->image_format)) return false;
+    if (!create_framebuffers(rs)) return false;
+
+    printf("[vulkan] Swapchain created: %u images, format=%d, extent=%ux%u, %u framebuffers\n",
+           rs->image_count, (int)rs->image_format, rs->extent.width, rs->extent.height, rs->image_count);
 
     return true;
 }
 
 static void destroy_swapchain(RendererSurface* rs) {
+    /* Order matters: framebuffers reference image views, which
+       reference swapchain images, so destroy in reverse of creation. */
+    if (rs->framebuffers) {
+        for (uint32_t i = 0; i < rs->image_count; i++) {
+            if (rs->framebuffers[i] != VK_NULL_HANDLE) {
+                vkDestroyFramebuffer(g_device, rs->framebuffers[i], NULL);
+            }
+        }
+        free(rs->framebuffers);
+        rs->framebuffers = NULL;
+    }
+
     if (rs->image_views) {
         for (uint32_t i = 0; i < rs->image_count; i++) {
             vkDestroyImageView(g_device, rs->image_views[i], NULL);
@@ -557,6 +671,11 @@ static bool vulkan_init(const PlatformAPI* platform) {
 static void vulkan_shutdown(void) {
     if (g_device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(g_device);
+        if (g_render_pass != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(g_device, g_render_pass, NULL);
+            g_render_pass = VK_NULL_HANDLE;
+            g_render_pass_format = VK_FORMAT_UNDEFINED;
+        }
         vkDestroyDevice(g_device, NULL);
         g_device = VK_NULL_HANDLE;
     }
@@ -616,6 +735,7 @@ static RendererSurface* vulkan_create_surface(PlatformWindow* window) {
     g_platform->get_framebuffer_size(window, &width, &height);
 
     if (!create_swapchain(rs, width, height)) {
+        destroy_swapchain(rs); /* safe on partially built state */
         vkDestroySurfaceKHR(g_instance, surface, NULL);
         free(rs);
         return NULL;
