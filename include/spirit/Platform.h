@@ -2,6 +2,7 @@
 #define SPIRIT_PLATFORM_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include <stdbool.h>
 
 /* ============================================================
@@ -29,12 +30,8 @@
 
 typedef enum {
     ENGINE_KEY_UNKNOWN = 0,
-    ENGINE_KEY_A,
-    ENGINE_KEY_B,
-    ENGINE_KEY_C, /* ... fill out full alphabet/keys later */
-    ENGINE_KEY_W,
-    ENGINE_KEY_S,
-    ENGINE_KEY_D,
+    ENGINE_KEY_A, ENGINE_KEY_B, ENGINE_KEY_C, /* ... fill out full alphabet/keys later */
+    ENGINE_KEY_W, ENGINE_KEY_S, ENGINE_KEY_D,
     ENGINE_KEY_SPACE,
     ENGINE_KEY_ESCAPE,
     ENGINE_KEY_COUNT
@@ -58,7 +55,7 @@ typedef struct {
 } WindowCreateInfo;
 
 /* Opaque handle. Only the platform_<os>.c implementation knows
-   the real contents (HWND, Display* / Window, NSWindow*, etc). The
+   the real contents (HWND, an X11 Display+Window pair, NSWindow*, etc). The
    rest of the engine treats this as an ID with a pointer's shape. */
 typedef struct PlatformWindow PlatformWindow;
 
@@ -132,6 +129,15 @@ typedef struct PlatformAPI {
 
     /* --- timing --- */
     double (*get_time_seconds)(void); /* monotonic, since init() */
+
+    /* --- file I/O ---
+       Reads an entire file into a heap buffer. The path is relative to
+       the directory containing the executable, not the current working
+       directory, so assets resolve the same way no matter how the
+       program was launched. The buffer has a null terminator appended
+       for convenience (not counted in out_size). The caller releases it
+       with free(). Returns NULL on any failure. */
+    void* (*read_file)(const char* path_relative_to_executable, size_t* out_size);
 
     /* --- misc --- */
     void  (*sleep_ms)(uint32_t milliseconds);

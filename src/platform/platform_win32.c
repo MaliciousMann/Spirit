@@ -11,6 +11,7 @@
 #include <windowsx.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #define SPIRIT_MAX_WINDOWS 16
 
@@ -346,6 +347,64 @@ static void win32_sleep_ms(uint32_t milliseconds) {
     Sleep(milliseconds);
 }
 
+/* ---------- file I/O ---------- */
+
+static void* win32_read_file(const char* relative_path, size_t* out_size) {
+    if (out_size) *out_size = 0;
+    if (!relative_path) return NULL;
+
+    /* Directory containing the running .exe, including the trailing backslash. */
+    wchar_t exe_dir[MAX_PATH];
+    DWORD exe_len = GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
+    if (exe_len == 0 || exe_len >= MAX_PATH) return NULL;
+    wchar_t* last_slash = wcsrchr(exe_dir, L'\\');
+    if (!last_slash) return NULL;
+    *(last_slash + 1) = L'\0';
+
+    wchar_t rel[MAX_PATH];
+    if (!MultiByteToWideChar(CP_UTF8, 0, relative_path, -1, rel, MAX_PATH)) return NULL;
+    for (wchar_t* c = rel; *c; c++) {
+        if (*c == L'/') *c = L'\\'; /* normalize so callers can use forward slashes */
+    }
+
+    size_t dir_len = wcslen(exe_dir);
+    size_t rel_len = wcslen(rel);
+    wchar_t full[MAX_PATH * 2];
+    if (dir_len + rel_len + 1 > MAX_PATH * 2) return NULL;
+    memcpy(full, exe_dir, dir_len * sizeof(wchar_t));
+    memcpy(full + dir_len, rel, (rel_len + 1) * sizeof(wchar_t));
+
+    HANDLE file = CreateFileW(full, GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 0x7FFFFFFF) {
+        CloseHandle(file);
+        return NULL;
+    }
+
+    size_t byte_count = (size_t)size.QuadPart;
+    unsigned char* data = (unsigned char*)malloc(byte_count + 1);
+    if (!data) {
+        CloseHandle(file);
+        return NULL;
+    }
+
+    DWORD bytes_read = 0;
+    BOOL ok = (byte_count == 0) ? TRUE : ReadFile(file, data, (DWORD)byte_count, &bytes_read, NULL);
+    CloseHandle(file);
+
+    if (!ok || bytes_read != (DWORD)byte_count) {
+        free(data);
+        return NULL;
+    }
+
+    data[byte_count] = 0;
+    if (out_size) *out_size = byte_count;
+    return data;
+}
+
 /* ---------- API table ---------- */
 
 static const PlatformAPI g_win32_api = {
@@ -388,6 +447,7 @@ static const PlatformAPI g_win32_api = {
     .get_scroll_delta = win32_get_scroll_delta,
 
     .get_time_seconds = win32_get_time_seconds,
+    .read_file = win32_read_file,
     .sleep_ms = win32_sleep_ms,
 };
 

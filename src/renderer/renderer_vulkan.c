@@ -57,6 +57,16 @@ struct RendererSurface {
     VkFramebuffer* framebuffers; /* one per swapchain image, wrapping its image view */
 };
 
+struct RendererShaderModule {
+    VkShaderModule module;
+    ShaderStage    stage;
+};
+
+struct RendererPipeline {
+    VkPipeline       pipeline;
+    VkPipelineLayout layout; /* empty for now; descriptor set layouts get added with uniform support */
+};
+
 #ifndef NDEBUG
 static const bool g_validation_enabled = true;
 #else
@@ -789,19 +799,212 @@ static void vulkan_update_buffer(RendererBuffer* buffer, const void* data, size_
     (void)buffer; (void)data; (void)size; (void)offset;
 }
 
+/* ---------- RendererAPI: shader modules ---------- */
+
 static RendererShaderModule* vulkan_create_shader_module(const ShaderModuleCreateInfo* info) {
-    (void)info;
-    fprintf(stderr, "[vulkan] create_shader_module: not yet implemented.\n");
-    return NULL;
+    if (g_device == VK_NULL_HANDLE) {
+        fprintf(stderr, "[vulkan] create_shader_module: no device yet -- call create_surface first.\n");
+        return NULL;
+    }
+    /* SPIR-V is a stream of 32-bit words, so a valid size is always a multiple of 4. */
+    if (!info || !info->spirv_code || info->spirv_size == 0 || (info->spirv_size % 4) != 0) {
+        fprintf(stderr, "[vulkan] create_shader_module: invalid SPIR-V data.\n");
+        return NULL;
+    }
+
+    VkShaderModuleCreateInfo create_info;
+    memset(&create_info, 0, sizeof(create_info));
+    create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    create_info.codeSize = info->spirv_size;
+    create_info.pCode = info->spirv_code;
+
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkResult result = vkCreateShaderModule(g_device, &create_info, NULL, &module);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkCreateShaderModule failed (VkResult = %d)\n", result);
+        return NULL;
+    }
+
+    RendererShaderModule* shader = (RendererShaderModule*)malloc(sizeof(RendererShaderModule));
+    shader->module = module;
+    shader->stage = info->stage;
+    return shader;
 }
-static void vulkan_destroy_shader_module(RendererShaderModule* shader) { (void)shader; }
+
+static void vulkan_destroy_shader_module(RendererShaderModule* shader) {
+    if (!shader) return;
+    vkDestroyShaderModule(g_device, shader->module, NULL);
+    free(shader);
+}
+
+/* ---------- RendererAPI: pipeline ---------- */
+
+static VkFormat vertex_format_to_vk(VertexFormat format) {
+    switch (format) {
+        case VERTEX_FORMAT_FLOAT1: return VK_FORMAT_R32_SFLOAT;
+        case VERTEX_FORMAT_FLOAT2: return VK_FORMAT_R32G32_SFLOAT;
+        case VERTEX_FORMAT_FLOAT3: return VK_FORMAT_R32G32B32_SFLOAT;
+        case VERTEX_FORMAT_FLOAT4: return VK_FORMAT_R32G32B32A32_SFLOAT;
+    }
+    return VK_FORMAT_UNDEFINED;
+}
 
 static RendererPipeline* vulkan_create_pipeline(const PipelineCreateInfo* info) {
-    (void)info;
-    fprintf(stderr, "[vulkan] create_pipeline: not yet implemented.\n");
-    return NULL;
+    if (g_render_pass == VK_NULL_HANDLE) {
+        /* The shared render pass is created when the first swapchain is. */
+        fprintf(stderr, "[vulkan] create_pipeline: no render pass yet -- call create_surface first.\n");
+        return NULL;
+    }
+    if (!info || !info->vertex_shader || !info->fragment_shader) {
+        fprintf(stderr, "[vulkan] create_pipeline: both a vertex and a fragment shader are required.\n");
+        return NULL;
+    }
+
+    /* --- shader stages --- */
+    VkPipelineShaderStageCreateInfo stages[2];
+    memset(stages, 0, sizeof(stages));
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = info->vertex_shader->module;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = info->fragment_shader->module;
+    stages[1].pName = "main";
+
+    /* --- vertex input: translated from the backend-neutral VertexLayout --- */
+    const VertexLayout* layout = &info->vertex_layout;
+    VkVertexInputBindingDescription binding;
+    memset(&binding, 0, sizeof(binding));
+    VkVertexInputAttributeDescription* attributes = NULL;
+
+    VkPipelineVertexInputStateCreateInfo vertex_input;
+    memset(&vertex_input, 0, sizeof(vertex_input));
+    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+    if (layout->attribute_count > 0) {
+        binding.binding = 0;
+        binding.stride = layout->stride;
+        binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+        attributes = (VkVertexInputAttributeDescription*)malloc(
+            sizeof(VkVertexInputAttributeDescription) * layout->attribute_count);
+        for (uint32_t i = 0; i < layout->attribute_count; i++) {
+            attributes[i].location = layout->attributes[i].location;
+            attributes[i].binding = 0;
+            attributes[i].format = vertex_format_to_vk(layout->attributes[i].format);
+            attributes[i].offset = layout->attributes[i].offset;
+        }
+        vertex_input.vertexBindingDescriptionCount = 1;
+        vertex_input.pVertexBindingDescriptions = &binding;
+        vertex_input.vertexAttributeDescriptionCount = layout->attribute_count;
+        vertex_input.pVertexAttributeDescriptions = attributes;
+    }
+    /* With attribute_count == 0 (like the hardcoded triangle shader), the
+       vertex input state stays empty: no bindings, no attributes. */
+
+    VkPipelineInputAssemblyStateCreateInfo input_assembly;
+    memset(&input_assembly, 0, sizeof(input_assembly));
+    input_assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    input_assembly.primitiveRestartEnable = VK_FALSE;
+
+    /* Viewport and scissor are dynamic: only their counts are fixed here,
+       and the real rectangles are set while recording commands. That means
+       a window resize never forces the pipeline to be rebuilt. */
+    VkPipelineViewportStateCreateInfo viewport_state;
+    memset(&viewport_state, 0, sizeof(viewport_state));
+    viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport_state.viewportCount = 1;
+    viewport_state.scissorCount = 1;
+
+    VkDynamicState dynamic_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dynamic_state;
+    memset(&dynamic_state, 0, sizeof(dynamic_state));
+    dynamic_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamic_state.dynamicStateCount = 2;
+    dynamic_state.pDynamicStates = dynamic_states;
+
+    VkPipelineRasterizationStateCreateInfo rasterizer;
+    memset(&rasterizer, 0, sizeof(rasterizer));
+    rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+    rasterizer.lineWidth = 1.0f;
+    /* Culling is off for now so a winding-order mistake can't make the
+       first triangle silently vanish. We'll turn on back-face culling once
+       meshes with a known winding convention exist. */
+    rasterizer.cullMode = VK_CULL_MODE_NONE;
+    rasterizer.frontFace = VK_FRONT_FACE_CLOCKWISE;
+
+    VkPipelineMultisampleStateCreateInfo multisample;
+    memset(&multisample, 0, sizeof(multisample));
+    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineColorBlendAttachmentState blend_attachment;
+    memset(&blend_attachment, 0, sizeof(blend_attachment));
+    blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    blend_attachment.blendEnable = VK_FALSE;
+
+    VkPipelineColorBlendStateCreateInfo color_blend;
+    memset(&color_blend, 0, sizeof(color_blend));
+    color_blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    color_blend.attachmentCount = 1;
+    color_blend.pAttachments = &blend_attachment;
+
+    /* Pipeline layout describes the resources (descriptor sets, push
+       constants) shaders can access. This shader needs none yet. */
+    VkPipelineLayoutCreateInfo layout_info;
+    memset(&layout_info, 0, sizeof(layout_info));
+    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    VkResult result = vkCreatePipelineLayout(g_device, &layout_info, NULL, &pipeline_layout);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkCreatePipelineLayout failed (VkResult = %d)\n", result);
+        free(attributes);
+        return NULL;
+    }
+
+    VkGraphicsPipelineCreateInfo pipeline_info;
+    memset(&pipeline_info, 0, sizeof(pipeline_info));
+    pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pipeline_info.stageCount = 2;
+    pipeline_info.pStages = stages;
+    pipeline_info.pVertexInputState = &vertex_input;
+    pipeline_info.pInputAssemblyState = &input_assembly;
+    pipeline_info.pViewportState = &viewport_state;
+    pipeline_info.pRasterizationState = &rasterizer;
+    pipeline_info.pMultisampleState = &multisample;
+    pipeline_info.pColorBlendState = &color_blend;
+    pipeline_info.pDynamicState = &dynamic_state;
+    pipeline_info.layout = pipeline_layout;
+    pipeline_info.renderPass = g_render_pass;
+    pipeline_info.subpass = 0;
+
+    VkPipeline vk_pipeline = VK_NULL_HANDLE;
+    result = vkCreateGraphicsPipelines(g_device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &vk_pipeline);
+    free(attributes); /* Vulkan copied what it needed during creation */
+
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkCreateGraphicsPipelines failed (VkResult = %d)\n", result);
+        vkDestroyPipelineLayout(g_device, pipeline_layout, NULL);
+        return NULL;
+    }
+
+    RendererPipeline* pipeline = (RendererPipeline*)malloc(sizeof(RendererPipeline));
+    pipeline->pipeline = vk_pipeline;
+    pipeline->layout = pipeline_layout;
+    return pipeline;
 }
-static void vulkan_destroy_pipeline(RendererPipeline* pipeline) { (void)pipeline; }
+
+static void vulkan_destroy_pipeline(RendererPipeline* pipeline) {
+    if (!pipeline) return;
+    vkDestroyPipeline(g_device, pipeline->pipeline, NULL);
+    vkDestroyPipelineLayout(g_device, pipeline->layout, NULL);
+    free(pipeline);
+}
 
 static RendererCommandList* vulkan_begin_frame(RendererSurface* surface) {
     (void)surface;

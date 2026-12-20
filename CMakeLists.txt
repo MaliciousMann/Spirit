@@ -57,6 +57,44 @@ target_link_libraries(Spirit PRIVATE
     Vulkan::Vulkan
 )
 
+# ------------------------------------------------------------
+# Shaders: compile GLSL -> SPIR-V with glslc (ships with the Vulkan SDK)
+# Every .vert/.frag/.comp in assets/shaders/ is picked up automatically
+# (CONFIGURE_DEPENDS re-scans when files are added), and the .spv output
+# lands in a "shaders" folder next to the executable, which is where the
+# engine's platform->read_file("shaders/...") looks for it.
+# ------------------------------------------------------------
+if(NOT Vulkan_GLSLC_EXECUTABLE)
+    message(FATAL_ERROR "glslc was not found. It ships with the Vulkan SDK; check that the SDK install is complete.")
+endif()
+
+file(GLOB SPIRIT_SHADER_SOURCES CONFIGURE_DEPENDS
+    ${CMAKE_SOURCE_DIR}/assets/shaders/*.vert
+    ${CMAKE_SOURCE_DIR}/assets/shaders/*.frag
+    ${CMAKE_SOURCE_DIR}/assets/shaders/*.comp
+)
+
+set(SPIRIT_SHADER_COMMANDS "")
+foreach(shader_source ${SPIRIT_SHADER_SOURCES})
+    get_filename_component(shader_name ${shader_source} NAME)
+    list(APPEND SPIRIT_SHADER_COMMANDS
+        COMMAND ${Vulkan_GLSLC_EXECUTABLE} ${shader_source}
+                -o $<TARGET_FILE_DIR:Spirit>/shaders/${shader_name}.spv
+    )
+endforeach()
+
+# A custom target (rather than a POST_BUILD step) re-runs every build, so
+# editing a shader and pressing Build always refreshes its .spv, even when
+# no C file changed. glslc takes milliseconds on files this small.
+add_custom_target(SpiritShaders ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:Spirit>/shaders
+    ${SPIRIT_SHADER_COMMANDS}
+    SOURCES ${SPIRIT_SHADER_SOURCES}
+    COMMENT "Compiling shaders to SPIR-V"
+    VERBATIM
+)
+add_dependencies(Spirit SpiritShaders)
+
 if(SPIRIT_RENDERER_D3D12 AND WIN32)
     target_link_libraries(Spirit PRIVATE d3d12 dxgi d3dcompiler)
 endif()
