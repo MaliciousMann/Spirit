@@ -104,6 +104,9 @@ int main(void) {
     printf("Graphics pipeline created successfully.\n");
     printf("Window created. Press ESCAPE or close the window to exit.\n");
 
+    int last_width = 0, last_height = 0;
+    platform->get_framebuffer_size(window, &last_width, &last_height);
+
     while (!platform->window_should_close(window)) {
         platform->poll_events();
 
@@ -111,9 +114,34 @@ int main(void) {
             platform->set_window_should_close(window, true);
         }
 
-        /* begin_frame/end_frame aren't implemented yet, so nothing is drawn.
-           Command buffers and sync objects come next. */
-        platform->sleep_ms(16);
+        /* Keep the swapchain matched to the window. A size of 0x0 means the
+           window is minimized; resize_surface handles that by releasing the
+           swapchain until a real size comes back. */
+        int width, height;
+        platform->get_framebuffer_size(window, &width, &height);
+        if (width != last_width || height != last_height) {
+            renderer->resize_surface(surface, width, height);
+            last_width = width;
+            last_height = height;
+        }
+
+        RendererCommandList* cmd = renderer->begin_frame(surface);
+        if (!cmd) {
+            /* Nothing to draw into: minimized, or the swapchain went out of
+               date. Rebuild it if the window has a real size, then retry. */
+            if (width > 0 && height > 0) {
+                renderer->resize_surface(surface, width, height);
+            }
+            platform->sleep_ms(16); /* don't spin while minimized */
+            continue;
+        }
+
+        renderer->cmd_bind_pipeline(cmd, pipeline);
+        renderer->cmd_draw(cmd, 3, 0); /* the triangle's vertices live in the vertex shader */
+        renderer->end_frame(surface, cmd);
+
+        /* No sleep here: presenting with vsync (FIFO) blocks until the
+           display is ready, which paces the loop to the refresh rate. */
     }
 
     exit_code = 0;

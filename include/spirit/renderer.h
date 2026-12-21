@@ -132,11 +132,22 @@ typedef struct RendererAPI {
 
     /* --- frame lifecycle ---
        begin_frame acquires the next swapchain image and returns a
-       command list ready for recording. end_frame submits the
-       recorded commands and presents. If the window was resized
-       (or the swapchain is otherwise out of date), begin_frame
-       returns NULL -- caller should call resize_surface and retry
-       next frame rather than treating it as a fatal error. */
+       command list ready for recording. By the time it returns, the
+       surface has already been cleared to the engine's background
+       color and its viewport/scissor cover the whole surface, so
+       callers only need cmd_set_viewport to draw into a sub-region.
+       end_frame submits the recorded commands and presents.
+
+       begin_frame returns NULL when there is nothing to draw into:
+       the window is minimized (the surface has no swapchain), or the
+       swapchain is out of date or suboptimal (e.g. after a resize).
+       This is normal, not an error -- skip drawing, call
+       resize_surface with the window's current size (when nonzero),
+       and try again next frame.
+
+       Each successful begin_frame must be paired with exactly one
+       end_frame on the same surface. The returned command list is
+       only valid until that end_frame. */
     RendererCommandList* (*begin_frame)(RendererSurface* surface);
     void                  (*end_frame)(RendererSurface* surface, RendererCommandList* cmd);
 

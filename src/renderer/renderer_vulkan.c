@@ -42,6 +42,31 @@ static bool              g_device_ready = false;
 static VkRenderPass g_render_pass = VK_NULL_HANDLE;
 static VkFormat     g_render_pass_format = VK_FORMAT_UNDEFINED;
 
+/* One command pool, created on the graphics queue family, that every
+   surface allocates its per-frame command buffers from. The engine is
+   single-threaded for now; multithreaded recording would need one pool
+   per thread, since a pool must not be used from two threads at once. */
+static VkCommandPool g_command_pool = VK_NULL_HANDLE;
+
+/* How many frames the CPU may record ahead of the GPU. With 2, the CPU
+   can be preparing frame N+1 while the GPU still renders frame N. More
+   increases throughput slightly but adds input latency. */
+#define MAX_FRAMES_IN_FLIGHT 2
+
+/* Present mode policy: true = FIFO (vsync, caps the frame rate to the
+   display's refresh). false = prefer MAILBOX/IMMEDIATE (uncapped). This
+   becomes a user-facing setting later. */
+static const bool g_vsync = true;
+
+/* Background color each frame is cleared to. These are LINEAR values:
+   the swapchain is sRGB, so the hardware converts on write, which makes
+   this appear as a brighter slate blue than the raw numbers suggest. */
+static const float g_clear_color[4] = { 0.02f, 0.03f, 0.06f, 1.0f };
+
+struct RendererCommandList {
+    VkCommandBuffer buffer;
+};
+
 struct RendererSurface {
     VkSurfaceKHR    surface;
     PlatformWindow* window;
@@ -55,6 +80,23 @@ struct RendererSurface {
     VkImageView*  image_views; /* owned by us, must be destroyed individually */
 
     VkFramebuffer* framebuffers; /* one per swapchain image, wrapping its image view */
+
+    /* --- per-frame-in-flight resources (created once per surface) --- */
+    RendererCommandList command_lists[MAX_FRAMES_IN_FLIGHT];
+    VkSemaphore         image_available[MAX_FRAMES_IN_FLIGHT]; /* signaled when the presentation engine hands us an image */
+    VkFence             in_flight[MAX_FRAMES_IN_FLIGHT];       /* signaled when the GPU finishes that frame's work */
+
+    /* --- per-swapchain-image resources (recreated with the swapchain) ---
+       One "render finished" semaphore per swapchain IMAGE rather than per
+       frame in flight: the presentation engine may still be waiting on a
+       semaphore after a frame's fence signals, so reusing a per-frame one
+       can race. An image can only be re-acquired after its previous
+       present has consumed the semaphore, so per-image is always safe. */
+    VkSemaphore* render_finished;
+
+    uint32_t current_frame;       /* 0..MAX_FRAMES_IN_FLIGHT-1, which in-flight slot we're on */
+    uint32_t current_image_index; /* swapchain image acquired for the frame being recorded */
+    bool     needs_recreate;      /* swapchain is out of date or suboptimal; begin_frame returns NULL until resized */
 };
 
 struct RendererShaderModule {
@@ -422,12 +464,20 @@ static VkSurfaceFormatKHR choose_surface_format(const SwapchainSupportDetails* d
 }
 
 static VkPresentModeKHR choose_present_mode(const SwapchainSupportDetails* details) {
-    for (uint32_t i = 0; i < details->present_mode_count; i++) {
-        if (details->present_modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) {
-            return details->present_modes[i]; /* low-latency triple buffering, if available */
+    if (!g_vsync) {
+        /* Uncapped: MAILBOX gives low-latency triple buffering without
+           tearing; IMMEDIATE tears but has the lowest latency. */
+        for (uint32_t i = 0; i < details->present_mode_count; i++) {
+            if (details->present_modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) return VK_PRESENT_MODE_MAILBOX_KHR;
+        }
+        for (uint32_t i = 0; i < details->present_mode_count; i++) {
+            if (details->present_modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) return VK_PRESENT_MODE_IMMEDIATE_KHR;
         }
     }
-    return VK_PRESENT_MODE_FIFO_KHR; /* guaranteed available by the spec -- standard vsync */
+    /* FIFO is the one mode the spec guarantees every implementation has:
+       standard vsync. It also paces the render loop for us, since
+       presenting blocks until the display is ready for the next image. */
+    return VK_PRESENT_MODE_FIFO_KHR;
 }
 
 static VkExtent2D choose_extent(const VkSurfaceCapabilitiesKHR* capabilities, int window_width, int window_height) {
@@ -633,6 +683,19 @@ static bool create_swapchain(RendererSurface* rs, int window_width, int window_h
     if (!ensure_render_pass(rs->image_format)) return false;
     if (!create_framebuffers(rs)) return false;
 
+    rs->render_finished = (VkSemaphore*)calloc(rs->image_count, sizeof(VkSemaphore));
+    VkSemaphoreCreateInfo semaphore_info;
+    memset(&semaphore_info, 0, sizeof(semaphore_info));
+    semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    for (uint32_t i = 0; i < rs->image_count; i++) {
+        if (vkCreateSemaphore(g_device, &semaphore_info, NULL, &rs->render_finished[i]) != VK_SUCCESS) {
+            fprintf(stderr, "[vulkan] vkCreateSemaphore failed for swapchain image %u\n", i);
+            return false;
+        }
+    }
+
+    rs->needs_recreate = false;
+
     printf("[vulkan] Swapchain created: %u images, format=%d, extent=%ux%u, %u framebuffers\n",
            rs->image_count, (int)rs->image_format, rs->extent.width, rs->extent.height, rs->image_count);
 
@@ -640,6 +703,16 @@ static bool create_swapchain(RendererSurface* rs, int window_width, int window_h
 }
 
 static void destroy_swapchain(RendererSurface* rs) {
+    if (rs->render_finished) {
+        for (uint32_t i = 0; i < rs->image_count; i++) {
+            if (rs->render_finished[i] != VK_NULL_HANDLE) {
+                vkDestroySemaphore(g_device, rs->render_finished[i], NULL);
+            }
+        }
+        free(rs->render_finished);
+        rs->render_finished = NULL;
+    }
+
     /* Order matters: framebuffers reference image views, which
        reference swapchain images, so destroy in reverse of creation. */
     if (rs->framebuffers) {
@@ -669,6 +742,110 @@ static void destroy_swapchain(RendererSurface* rs) {
     }
 }
 
+/* ---------- command pool, frame resources, device teardown ---------- */
+
+static bool create_command_pool(void) {
+    VkCommandPoolCreateInfo info;
+    memset(&info, 0, sizeof(info));
+    info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    /* RESET_COMMAND_BUFFER lets us re-record one command buffer each frame
+       (vkResetCommandBuffer) instead of resetting the whole pool. */
+    info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    info.queueFamilyIndex = g_graphics_family;
+
+    VkResult result = vkCreateCommandPool(g_device, &info, NULL, &g_command_pool);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkCreateCommandPool failed (VkResult = %d)\n", result);
+        g_command_pool = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
+/* Destroys everything tied to the logical device, then the device itself.
+   Used both for normal shutdown and for backing out of a failed setup. */
+static void destroy_device_objects(void) {
+    if (g_device == VK_NULL_HANDLE) return;
+
+    vkDeviceWaitIdle(g_device);
+    if (g_command_pool != VK_NULL_HANDLE) {
+        vkDestroyCommandPool(g_device, g_command_pool, NULL);
+        g_command_pool = VK_NULL_HANDLE;
+    }
+    if (g_render_pass != VK_NULL_HANDLE) {
+        vkDestroyRenderPass(g_device, g_render_pass, NULL);
+        g_render_pass = VK_NULL_HANDLE;
+        g_render_pass_format = VK_FORMAT_UNDEFINED;
+    }
+    vkDestroyDevice(g_device, NULL);
+    g_device = VK_NULL_HANDLE;
+    g_graphics_queue = VK_NULL_HANDLE;
+    g_present_queue = VK_NULL_HANDLE;
+}
+
+static bool create_frame_resources(RendererSurface* rs) {
+    VkCommandBuffer buffers[MAX_FRAMES_IN_FLIGHT];
+
+    VkCommandBufferAllocateInfo alloc_info;
+    memset(&alloc_info, 0, sizeof(alloc_info));
+    alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    alloc_info.commandPool = g_command_pool;
+    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; /* submitted directly to a queue */
+    alloc_info.commandBufferCount = MAX_FRAMES_IN_FLIGHT;
+
+    VkResult result = vkAllocateCommandBuffers(g_device, &alloc_info, buffers);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkAllocateCommandBuffers failed (VkResult = %d)\n", result);
+        return false;
+    }
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        rs->command_lists[i].buffer = buffers[i];
+    }
+
+    VkSemaphoreCreateInfo semaphore_info;
+    memset(&semaphore_info, 0, sizeof(semaphore_info));
+    semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+
+    /* Fences start SIGNALED so the very first begin_frame's wait returns
+       immediately instead of waiting forever on work that never ran. */
+    VkFenceCreateInfo fence_info;
+    memset(&fence_info, 0, sizeof(fence_info));
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        if (vkCreateSemaphore(g_device, &semaphore_info, NULL, &rs->image_available[i]) != VK_SUCCESS ||
+            vkCreateFence(g_device, &fence_info, NULL, &rs->in_flight[i]) != VK_SUCCESS) {
+            fprintf(stderr, "[vulkan] Failed to create sync objects for frame %u\n", i);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Safe on a partially built surface: only non-null handles are destroyed. */
+static void destroy_frame_resources(RendererSurface* rs) {
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        if (rs->in_flight[i] != VK_NULL_HANDLE) {
+            vkDestroyFence(g_device, rs->in_flight[i], NULL);
+            rs->in_flight[i] = VK_NULL_HANDLE;
+        }
+        if (rs->image_available[i] != VK_NULL_HANDLE) {
+            vkDestroySemaphore(g_device, rs->image_available[i], NULL);
+            rs->image_available[i] = VK_NULL_HANDLE;
+        }
+    }
+
+    if (rs->command_lists[0].buffer != VK_NULL_HANDLE) {
+        VkCommandBuffer buffers[MAX_FRAMES_IN_FLIGHT];
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+            buffers[i] = rs->command_lists[i].buffer;
+            rs->command_lists[i].buffer = VK_NULL_HANDLE;
+        }
+        vkFreeCommandBuffers(g_device, g_command_pool, MAX_FRAMES_IN_FLIGHT, buffers);
+    }
+}
+
 /* ---------- RendererAPI: lifecycle ---------- */
 
 static bool vulkan_init(const PlatformAPI* platform) {
@@ -679,16 +856,7 @@ static bool vulkan_init(const PlatformAPI* platform) {
 }
 
 static void vulkan_shutdown(void) {
-    if (g_device != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(g_device);
-        if (g_render_pass != VK_NULL_HANDLE) {
-            vkDestroyRenderPass(g_device, g_render_pass, NULL);
-            g_render_pass = VK_NULL_HANDLE;
-            g_render_pass_format = VK_FORMAT_UNDEFINED;
-        }
-        vkDestroyDevice(g_device, NULL);
-        g_device = VK_NULL_HANDLE;
-    }
+    destroy_device_objects();
     destroy_debug_messenger();
     if (g_instance != VK_NULL_HANDLE) {
         vkDestroyInstance(g_instance, NULL);
@@ -729,7 +897,9 @@ static RendererSurface* vulkan_create_surface(PlatformWindow* window) {
 #endif
 
     if (!g_device_ready) {
-        if (!pick_physical_device(surface) || !create_logical_device()) {
+        bool ok = pick_physical_device(surface) && create_logical_device() && create_command_pool();
+        if (!ok) {
+            destroy_device_objects(); /* back out of anything half-created */
             vkDestroySurfaceKHR(g_instance, surface, NULL);
             return NULL;
         }
@@ -744,28 +914,32 @@ static RendererSurface* vulkan_create_surface(PlatformWindow* window) {
     int width, height;
     g_platform->get_framebuffer_size(window, &width, &height);
 
-    if (!create_swapchain(rs, width, height)) {
-        destroy_swapchain(rs); /* safe on partially built state */
+    if (!create_swapchain(rs, width, height) || !create_frame_resources(rs)) {
+        destroy_frame_resources(rs); /* both are safe on partially built state */
+        destroy_swapchain(rs);
         vkDestroySurfaceKHR(g_instance, surface, NULL);
         free(rs);
         return NULL;
     }
+
+    printf("[vulkan] Frame resources created: %u frames in flight, %u render-finished semaphores\n",
+           (unsigned)MAX_FRAMES_IN_FLIGHT, rs->image_count);
 
     return rs;
 }
 
 static void vulkan_destroy_surface(RendererSurface* surface) {
     if (!surface) return;
+    vkDeviceWaitIdle(g_device); /* nothing may still be using what we're about to destroy */
+    destroy_frame_resources(surface);
     destroy_swapchain(surface);
     vkDestroySurfaceKHR(g_instance, surface->surface, NULL);
     free(surface);
 }
 
-/* ---------- RendererAPI: not yet implemented ----------
-   Filled in over the next several steps: swapchain/resize,
-   buffers + device memory allocation, shader modules, graphics
-   pipeline, command pool/buffers, sync objects, and the actual
-   begin_frame/end_frame + cmd_* recording logic. */
+/* ---------- RendererAPI: resize and buffers ----------
+   Buffers (and the vertex/index binding commands that use them) are
+   still unimplemented; they come right after the first triangle. */
 
 static void vulkan_resize_surface(RendererSurface* surface, int width, int height) {
     if (!surface) return;
@@ -785,6 +959,7 @@ static void vulkan_resize_surface(RendererSurface* surface, int width, int heigh
 
     if (!create_swapchain(surface, width, height)) {
         fprintf(stderr, "[vulkan] Failed to recreate swapchain after resize.\n");
+        surface->needs_recreate = true; /* begin_frame keeps returning NULL; the caller can retry */
     }
 }
 
@@ -1006,20 +1181,180 @@ static void vulkan_destroy_pipeline(RendererPipeline* pipeline) {
     free(pipeline);
 }
 
-static RendererCommandList* vulkan_begin_frame(RendererSurface* surface) {
-    (void)surface;
-    return NULL; /* not yet implemented -- caller sees this the same
-                    as "swapchain out of date, try again next frame" */
-}
-static void vulkan_end_frame(RendererSurface* surface, RendererCommandList* cmd) {
-    (void)surface; (void)cmd;
+/* ---------- RendererAPI: frame lifecycle ----------
+   One frame, in order:
+     begin_frame : wait until this frame slot's previous work is done (fence),
+                   acquire a swapchain image, start recording, begin the render pass
+     cmd_*       : the caller records draw commands
+     end_frame   : end the render pass, submit to the GPU, present the image
+
+   GPU-side ordering uses semaphores:
+     image_available[frame]   acquire  --signals-->  submit waits (color-output stage)
+     render_finished[image]   submit   --signals-->  present waits
+   CPU/GPU pacing uses the fence in_flight[frame], signaled when the submit completes. */
+
+static RendererCommandList* vulkan_begin_frame(RendererSurface* rs) {
+    /* NULL means "nothing to draw into right now": the window is minimized
+       (no swapchain), or the swapchain is out of date / suboptimal. The caller
+       should call resize_surface with the current size and try again. */
+    if (!rs || rs->swapchain == VK_NULL_HANDLE || rs->needs_recreate) return NULL;
+
+    uint32_t frame = rs->current_frame;
+
+    /* Don't touch this slot's command buffer until the GPU has finished the
+       frame that last used it. */
+    vkWaitForFences(g_device, 1, &rs->in_flight[frame], VK_TRUE, UINT64_MAX);
+
+    uint32_t image_index = 0;
+    VkResult result = vkAcquireNextImageKHR(g_device, rs->swapchain, UINT64_MAX,
+                                            rs->image_available[frame], VK_NULL_HANDLE, &image_index);
+    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+        rs->needs_recreate = true; /* e.g. the window was resized; nothing was acquired */
+        return NULL;
+    }
+    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+        fprintf(stderr, "[vulkan] vkAcquireNextImageKHR failed (VkResult = %d)\n", result);
+        return NULL;
+    }
+    /* SUBOPTIMAL still returned an image, so we render this frame normally and
+       just flag the swapchain to be rebuilt before the next one. */
+    if (result == VK_SUBOPTIMAL_KHR) rs->needs_recreate = true;
+
+    rs->current_image_index = image_index;
+
+    RendererCommandList* list = &rs->command_lists[frame];
+    vkResetCommandBuffer(list->buffer, 0);
+
+    VkCommandBufferBeginInfo begin_info;
+    memset(&begin_info, 0, sizeof(begin_info));
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    if (vkBeginCommandBuffer(list->buffer, &begin_info) != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkBeginCommandBuffer failed\n");
+        return NULL;
+    }
+
+    VkClearValue clear;
+    memset(&clear, 0, sizeof(clear));
+    for (int i = 0; i < 4; i++) clear.color.float32[i] = g_clear_color[i];
+
+    VkRenderPassBeginInfo pass_info;
+    memset(&pass_info, 0, sizeof(pass_info));
+    pass_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    pass_info.renderPass = g_render_pass;
+    pass_info.framebuffer = rs->framebuffers[image_index];
+    pass_info.renderArea.offset.x = 0;
+    pass_info.renderArea.offset.y = 0;
+    pass_info.renderArea.extent = rs->extent;
+    pass_info.clearValueCount = 1;
+    pass_info.pClearValues = &clear;
+    vkCmdBeginRenderPass(list->buffer, &pass_info, VK_SUBPASS_CONTENTS_INLINE);
+
+    /* Viewport and scissor are dynamic pipeline state, so they must be set
+       before any draw. Default them to the whole surface so callers only need
+       cmd_set_viewport when they want to render to a sub-rectangle. */
+    VkViewport viewport;
+    viewport.x = 0.0f;
+    viewport.y = 0.0f;
+    viewport.width = (float)rs->extent.width;
+    viewport.height = (float)rs->extent.height;
+    viewport.minDepth = 0.0f;
+    viewport.maxDepth = 1.0f;
+    vkCmdSetViewport(list->buffer, 0, 1, &viewport);
+
+    VkRect2D scissor;
+    scissor.offset.x = 0;
+    scissor.offset.y = 0;
+    scissor.extent = rs->extent;
+    vkCmdSetScissor(list->buffer, 0, 1, &scissor);
+
+    return list;
 }
 
-static void vulkan_cmd_set_viewport(RendererCommandList* cmd, float x, float y, float w, float h) {
-    (void)cmd; (void)x; (void)y; (void)w; (void)h;
+static void vulkan_end_frame(RendererSurface* rs, RendererCommandList* cmd) {
+    if (!rs || !cmd) return;
+
+    uint32_t frame = rs->current_frame;
+    uint32_t image_index = rs->current_image_index;
+
+    vkCmdEndRenderPass(cmd->buffer);
+    if (vkEndCommandBuffer(cmd->buffer) != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkEndCommandBuffer failed\n");
+        return;
+    }
+
+    /* The fence is reset only now, immediately before the submit that will
+       signal it again. Resetting it earlier risks a later wait that never
+       returns if the frame bails out before submitting. */
+    vkResetFences(g_device, 1, &rs->in_flight[frame]);
+
+    /* Wait at the color-output stage, not earlier: vertex work can start
+       before the image is actually available. */
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+    VkSubmitInfo submit_info;
+    memset(&submit_info, 0, sizeof(submit_info));
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.waitSemaphoreCount = 1;
+    submit_info.pWaitSemaphores = &rs->image_available[frame];
+    submit_info.pWaitDstStageMask = &wait_stage;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &cmd->buffer;
+    submit_info.signalSemaphoreCount = 1;
+    submit_info.pSignalSemaphores = &rs->render_finished[image_index];
+
+    VkResult result = vkQueueSubmit(g_graphics_queue, 1, &submit_info, rs->in_flight[frame]);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkQueueSubmit failed (VkResult = %d)\n", result);
+        return;
+    }
+
+    VkPresentInfoKHR present_info;
+    memset(&present_info, 0, sizeof(present_info));
+    present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    present_info.waitSemaphoreCount = 1;
+    present_info.pWaitSemaphores = &rs->render_finished[image_index];
+    present_info.swapchainCount = 1;
+    present_info.pSwapchains = &rs->swapchain;
+    present_info.pImageIndices = &image_index;
+
+    result = vkQueuePresentKHR(g_present_queue, &present_info);
+    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
+        rs->needs_recreate = true; /* picked up by the next begin_frame */
+    } else if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkQueuePresentKHR failed (VkResult = %d)\n", result);
+    }
+
+    rs->current_frame = (frame + 1) % MAX_FRAMES_IN_FLIGHT;
 }
+
+/* ---------- RendererAPI: command recording ---------- */
+
+static void vulkan_cmd_set_viewport(RendererCommandList* cmd, float x, float y, float w, float h) {
+    if (!cmd) return;
+
+    VkViewport viewport;
+    viewport.x = x;
+    viewport.y = y;
+    viewport.width = w;
+    viewport.height = h;
+    viewport.minDepth = 0.0f;
+    viewport.maxDepth = 1.0f;
+    vkCmdSetViewport(cmd->buffer, 0, 1, &viewport);
+
+    /* The scissor must also be set (both are dynamic). Matching it to the
+       viewport means "render to this rectangle" behaves as expected.
+       Scissor offsets can't be negative, so clamp. */
+    VkRect2D scissor;
+    scissor.offset.x = (x > 0.0f) ? (int32_t)x : 0;
+    scissor.offset.y = (y > 0.0f) ? (int32_t)y : 0;
+    scissor.extent.width = (w > 0.0f) ? (uint32_t)w : 0;
+    scissor.extent.height = (h > 0.0f) ? (uint32_t)h : 0;
+    vkCmdSetScissor(cmd->buffer, 0, 1, &scissor);
+}
+
 static void vulkan_cmd_bind_pipeline(RendererCommandList* cmd, RendererPipeline* pipeline) {
-    (void)cmd; (void)pipeline;
+    if (!cmd || !pipeline) return;
+    vkCmdBindPipeline(cmd->buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
 }
 static void vulkan_cmd_bind_vertex_buffer(RendererCommandList* cmd, RendererBuffer* buffer) {
     (void)cmd; (void)buffer;
@@ -1028,7 +1363,8 @@ static void vulkan_cmd_bind_index_buffer(RendererCommandList* cmd, RendererBuffe
     (void)cmd; (void)buffer;
 }
 static void vulkan_cmd_draw(RendererCommandList* cmd, uint32_t vertex_count, uint32_t first_vertex) {
-    (void)cmd; (void)vertex_count; (void)first_vertex;
+    if (!cmd) return;
+    vkCmdDraw(cmd->buffer, vertex_count, 1, first_vertex, 0);
 }
 static void vulkan_cmd_draw_indexed(RendererCommandList* cmd, uint32_t index_count, uint32_t first_index) {
     (void)cmd; (void)index_count; (void)first_index;
