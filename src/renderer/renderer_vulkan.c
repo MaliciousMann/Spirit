@@ -103,6 +103,7 @@ struct RendererBuffer {
     VkBuffer       buffer;
     VkDeviceMemory memory;
     VkDeviceSize   size;
+    BufferUsage    usage; /* what it was created for, so misuse can be reported clearly */
     void*          mapped; /* persistently mapped pointer into the buffer's memory */
 };
 
@@ -1072,6 +1073,7 @@ static RendererBuffer* vulkan_create_buffer(const BufferCreateInfo* info) {
     buffer->buffer = vk_buffer;
     buffer->memory = memory;
     buffer->size = (VkDeviceSize)info->size;
+    buffer->usage = info->usage;
     buffer->mapped = mapped;
 
     if (info->initial_data) {
@@ -1486,18 +1488,55 @@ static void vulkan_cmd_bind_pipeline(RendererCommandList* cmd, RendererPipeline*
 }
 static void vulkan_cmd_bind_vertex_buffer(RendererCommandList* cmd, RendererBuffer* buffer) {
     if (!cmd || !buffer) return;
+    if (buffer->usage != BUFFER_USAGE_VERTEX) {
+        fprintf(stderr, "[vulkan] bind_vertex_buffer: this buffer was not created with BUFFER_USAGE_VERTEX -- ignored.\n");
+        return;
+    }
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd->buffer, 0, 1, &buffer->buffer, &offset); /* binding slot 0 */
 }
-static void vulkan_cmd_bind_index_buffer(RendererCommandList* cmd, RendererBuffer* buffer) {
-    (void)cmd; (void)buffer;
+static void vulkan_cmd_bind_index_buffer(RendererCommandList* cmd, RendererBuffer* buffer, size_t offset, IndexType type) {
+    if (!cmd || !buffer) return;
+    if (buffer->usage != BUFFER_USAGE_INDEX) {
+        fprintf(stderr, "[vulkan] bind_index_buffer: this buffer was not created with BUFFER_USAGE_INDEX -- ignored.\n");
+        return;
+    }
+
+    VkIndexType vk_type;
+    size_t index_size;
+    switch (type) {
+        case INDEX_TYPE_UINT16: vk_type = VK_INDEX_TYPE_UINT16; index_size = 2; break;
+        case INDEX_TYPE_UINT32: vk_type = VK_INDEX_TYPE_UINT32; index_size = 4; break;
+        default:
+            fprintf(stderr, "[vulkan] bind_index_buffer: unknown index type -- ignored.\n");
+            return;
+    }
+
+    /* Vulkan requires the offset to be a multiple of the index size and to lie
+       inside the buffer. Checked here so a mistake gets a clear message in every
+       build, instead of undefined behavior when validation layers are off. */
+    if ((offset % index_size) != 0) {
+        fprintf(stderr, "[vulkan] bind_index_buffer: offset %zu is not a multiple of the index size (%zu) -- ignored.\n",
+                offset, index_size);
+        return;
+    }
+    if ((VkDeviceSize)offset >= buffer->size) {
+        fprintf(stderr, "[vulkan] bind_index_buffer: offset %zu is outside the buffer (size %llu) -- ignored.\n",
+                offset, (unsigned long long)buffer->size);
+        return;
+    }
+
+    vkCmdBindIndexBuffer(cmd->buffer, buffer->buffer, (VkDeviceSize)offset, vk_type);
 }
 static void vulkan_cmd_draw(RendererCommandList* cmd, uint32_t vertex_count, uint32_t first_vertex) {
     if (!cmd) return;
     vkCmdDraw(cmd->buffer, vertex_count, 1, first_vertex, 0);
 }
 static void vulkan_cmd_draw_indexed(RendererCommandList* cmd, uint32_t index_count, uint32_t first_index) {
-    (void)cmd; (void)index_count; (void)first_index;
+    if (!cmd) return;
+    /* One instance, and no base-vertex offset: indices are used as-is. Both
+       get exposed once instancing and mesh pooling need them. */
+    vkCmdDrawIndexed(cmd->buffer, index_count, 1, first_index, 0, 0);
 }
 
 /* ---------- API table ---------- */

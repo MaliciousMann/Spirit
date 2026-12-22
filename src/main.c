@@ -11,13 +11,23 @@ typedef struct {
     float color[3];    /* r, g, b */
 } Vertex;
 
-/* The same triangle that used to be hardcoded in the vertex shader, now supplied
-   from C. Edit these numbers to move or recolor it. */
-static const Vertex g_triangle_vertices[3] = {
-    { {  0.0f, -0.5f }, { 1.0f, 0.0f, 0.0f } }, /* top,          red   */
-    { {  0.5f,  0.5f }, { 0.0f, 1.0f, 0.0f } }, /* bottom right, green */
-    { { -0.5f,  0.5f }, { 0.0f, 0.0f, 1.0f } }, /* bottom left,  blue  */
+/* A rectangle needs only 4 corners, but the GPU draws triangles, so it takes two
+   of them (6 corners). Rather than repeating the two shared corners in the vertex
+   buffer, the index buffer lists which vertices make up each triangle. Corners are
+   listed once and reused by number:
+
+       0 ---- 1        triangle A = 0, 1, 2
+       |  \   |        triangle B = 2, 3, 0
+       3 ---- 2                                                              */
+static const Vertex g_quad_vertices[4] = {
+    { { -0.5f, -0.5f }, { 1.0f, 0.0f, 0.0f } }, /* 0: top left,     red    */
+    { {  0.5f, -0.5f }, { 0.0f, 1.0f, 0.0f } }, /* 1: top right,    green  */
+    { {  0.5f,  0.5f }, { 0.0f, 0.0f, 1.0f } }, /* 2: bottom right, blue   */
+    { { -0.5f,  0.5f }, { 1.0f, 1.0f, 0.0f } }, /* 3: bottom left,  yellow */
 };
+
+/* 16-bit indices are enough for any mesh with up to 65,536 vertices. */
+static const uint16_t g_quad_indices[6] = { 0, 1, 2,  2, 3, 0 };
 
 /* Reads a compiled SPIR-V file through the platform layer and wraps it in a
    shader module. The module keeps its own copy of the code, so the file
@@ -53,6 +63,7 @@ int main(void) {
     RendererSurface* surface = NULL;
     RendererPipeline* pipeline = NULL;
     RendererBuffer*   vertex_buffer = NULL;
+    RendererBuffer*   index_buffer = NULL;
 
     if (!renderer) {
         fprintf(stderr, "Vulkan renderer backend is not compiled in\n");
@@ -132,15 +143,27 @@ int main(void) {
 
     BufferCreateInfo vertex_buffer_info = {
         .usage = BUFFER_USAGE_VERTEX,
-        .size = sizeof(g_triangle_vertices),
-        .initial_data = g_triangle_vertices,
+        .size = sizeof(g_quad_vertices),
+        .initial_data = g_quad_vertices,
     };
     vertex_buffer = renderer->create_buffer(&vertex_buffer_info);
     if (!vertex_buffer) {
         fprintf(stderr, "Failed to create vertex buffer\n");
         goto cleanup;
     }
-    printf("Vertex buffer created (%zu bytes).\n", sizeof(g_triangle_vertices));
+    printf("Vertex buffer created (%zu bytes).\n", sizeof(g_quad_vertices));
+
+    BufferCreateInfo index_buffer_info = {
+        .usage = BUFFER_USAGE_INDEX,
+        .size = sizeof(g_quad_indices),
+        .initial_data = g_quad_indices,
+    };
+    index_buffer = renderer->create_buffer(&index_buffer_info);
+    if (!index_buffer) {
+        fprintf(stderr, "Failed to create index buffer\n");
+        goto cleanup;
+    }
+    printf("Index buffer created (%zu bytes).\n", sizeof(g_quad_indices));
     printf("Window created. Press ESCAPE or close the window to exit.\n");
 
     int last_width = 0, last_height = 0;
@@ -177,7 +200,8 @@ int main(void) {
 
         renderer->cmd_bind_pipeline(cmd, pipeline);
         renderer->cmd_bind_vertex_buffer(cmd, vertex_buffer);
-        renderer->cmd_draw(cmd, 3, 0);
+        renderer->cmd_bind_index_buffer(cmd, index_buffer, 0, INDEX_TYPE_UINT16);
+        renderer->cmd_draw_indexed(cmd, 6, 0);
         renderer->end_frame(surface, cmd);
 
         /* No sleep here: presenting with vsync (FIFO) blocks until the
@@ -189,6 +213,7 @@ int main(void) {
 cleanup:
     if (renderer_ready) {
         renderer->wait_idle(); /* the GPU must be done with everything we destroy below */
+        renderer->destroy_buffer(index_buffer);
         renderer->destroy_buffer(vertex_buffer);
         renderer->destroy_pipeline(pipeline);
         renderer->destroy_surface(surface);

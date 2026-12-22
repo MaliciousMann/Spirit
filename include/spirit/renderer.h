@@ -43,6 +43,14 @@ typedef enum {
     /* BUFFER_USAGE_UNIFORM -- added once descriptor/uniform support lands */
 } BufferUsage;
 
+/* Width of each index in an index buffer. Only 16- and 32-bit exist:
+   8-bit indices are a Vulkan extension that D3D12 doesn't support, so
+   leaving them out keeps every backend able to implement this. */
+typedef enum {
+    INDEX_TYPE_UINT16, /* meshes up to 65,536 vertices; half the memory of 32-bit */
+    INDEX_TYPE_UINT32,
+} IndexType;
+
 typedef enum {
     SHADER_STAGE_VERTEX,
     SHADER_STAGE_FRAGMENT,
@@ -170,7 +178,12 @@ typedef struct RendererAPI {
     void (*cmd_set_viewport)(RendererCommandList* cmd, float x, float y, float width, float height);
     void (*cmd_bind_pipeline)(RendererCommandList* cmd, RendererPipeline* pipeline);
     void (*cmd_bind_vertex_buffer)(RendererCommandList* cmd, RendererBuffer* buffer);
-    void (*cmd_bind_index_buffer)(RendererCommandList* cmd, RendererBuffer* buffer);
+    /* The index type is supplied when binding, not stored on the buffer: a
+       buffer is just bytes, and this call says how to read them. That lets one
+       large buffer hold several meshes, each addressed by offset. `offset` is
+       in bytes and must be a multiple of the index size (2 for UINT16, 4 for
+       UINT32); a misaligned or out-of-range offset is rejected with an error. */
+    void (*cmd_bind_index_buffer)(RendererCommandList* cmd, RendererBuffer* buffer, size_t offset, IndexType type);
     void (*cmd_draw)(RendererCommandList* cmd, uint32_t vertex_count, uint32_t first_vertex);
     void (*cmd_draw_indexed)(RendererCommandList* cmd, uint32_t index_count, uint32_t first_index);
 
