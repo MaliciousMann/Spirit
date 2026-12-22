@@ -99,6 +99,13 @@ struct RendererSurface {
     bool     needs_recreate;      /* swapchain is out of date or suboptimal; begin_frame returns NULL until resized */
 };
 
+struct RendererBuffer {
+    VkBuffer       buffer;
+    VkDeviceMemory memory;
+    VkDeviceSize   size;
+    void*          mapped; /* persistently mapped pointer into the buffer's memory */
+};
+
 struct RendererShaderModule {
     VkShaderModule module;
     ShaderStage    stage;
@@ -938,8 +945,9 @@ static void vulkan_destroy_surface(RendererSurface* surface) {
 }
 
 /* ---------- RendererAPI: resize and buffers ----------
-   Buffers (and the vertex/index binding commands that use them) are
-   still unimplemented; they come right after the first triangle. */
+   Buffers currently live in host-visible, host-coherent memory: simple, and
+   the CPU can write to them at any time. Later, static geometry will move to
+   GPU-only memory (faster to read) filled through a staging buffer. */
 
 static void vulkan_resize_surface(RendererSurface* surface, int width, int height) {
     if (!surface) return;
@@ -963,15 +971,135 @@ static void vulkan_resize_surface(RendererSurface* surface, int width, int heigh
     }
 }
 
-static RendererBuffer* vulkan_create_buffer(const BufferCreateInfo* info) {
-    (void)info;
-    fprintf(stderr, "[vulkan] create_buffer: not yet implemented.\n");
-    return NULL;
+/* A GPU has several kinds of memory ("memory types"), each with different
+   properties: fast GPU-only memory, memory the CPU can write to, and so on.
+   A buffer's memory requirements list which types it can live in (a bitmask),
+   and we need one of those that also has the properties we want. */
+static bool find_memory_type(uint32_t allowed_types_bitmask, VkMemoryPropertyFlags required, uint32_t* out_index) {
+    VkPhysicalDeviceMemoryProperties props;
+    vkGetPhysicalDeviceMemoryProperties(g_physical_device, &props);
+
+    for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
+        bool allowed = (allowed_types_bitmask & (1u << i)) != 0;
+        bool has_properties = (props.memoryTypes[i].propertyFlags & required) == required;
+        if (allowed && has_properties) {
+            *out_index = i;
+            return true;
+        }
+    }
+    return false;
 }
 
-static void vulkan_destroy_buffer(RendererBuffer* buffer) { (void)buffer; }
+static RendererBuffer* vulkan_create_buffer(const BufferCreateInfo* info) {
+    if (g_device == VK_NULL_HANDLE) {
+        fprintf(stderr, "[vulkan] create_buffer: no device yet -- call create_surface first.\n");
+        return NULL;
+    }
+    if (!info || info->size == 0) {
+        fprintf(stderr, "[vulkan] create_buffer: size must be greater than zero.\n");
+        return NULL;
+    }
+
+    VkBufferUsageFlags usage = 0;
+    switch (info->usage) {
+        case BUFFER_USAGE_VERTEX: usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT; break;
+        case BUFFER_USAGE_INDEX:  usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;  break;
+        default:
+            fprintf(stderr, "[vulkan] create_buffer: unknown buffer usage.\n");
+            return NULL;
+    }
+
+    /* Step 1: the VkBuffer object itself. It's only a handle describing size and
+       usage; it has no memory behind it yet. */
+    VkBufferCreateInfo buffer_info;
+    memset(&buffer_info, 0, sizeof(buffer_info));
+    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer_info.size = (VkDeviceSize)info->size;
+    buffer_info.usage = usage;
+    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE; /* only the graphics queue touches it */
+
+    VkBuffer vk_buffer = VK_NULL_HANDLE;
+    VkResult result = vkCreateBuffer(g_device, &buffer_info, NULL, &vk_buffer);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkCreateBuffer failed (VkResult = %d)\n", result);
+        return NULL;
+    }
+
+    /* Step 2: ask what memory this buffer needs (size, alignment, allowed types)
+       and allocate it. HOST_VISIBLE lets the CPU write to it directly; HOST_COHERENT
+       means those writes become visible to the GPU without a manual flush. The spec
+       guarantees at least one memory type with both properties exists. */
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(g_device, vk_buffer, &requirements);
+
+    uint32_t memory_type = 0;
+    if (!find_memory_type(requirements.memoryTypeBits,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          &memory_type)) {
+        fprintf(stderr, "[vulkan] create_buffer: no host-visible, host-coherent memory type available.\n");
+        vkDestroyBuffer(g_device, vk_buffer, NULL);
+        return NULL;
+    }
+
+    VkMemoryAllocateInfo alloc_info;
+    memset(&alloc_info, 0, sizeof(alloc_info));
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = requirements.size; /* may be larger than the requested size (alignment) */
+    alloc_info.memoryTypeIndex = memory_type;
+
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    result = vkAllocateMemory(g_device, &alloc_info, NULL, &memory);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkAllocateMemory failed (VkResult = %d)\n", result);
+        vkDestroyBuffer(g_device, vk_buffer, NULL);
+        return NULL;
+    }
+
+    /* Step 3: attach the memory to the buffer, then map it so the CPU gets a pointer. */
+    result = vkBindBufferMemory(g_device, vk_buffer, memory, 0);
+    void* mapped = NULL;
+    if (result == VK_SUCCESS) {
+        result = vkMapMemory(g_device, memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+    }
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] binding or mapping buffer memory failed (VkResult = %d)\n", result);
+        vkFreeMemory(g_device, memory, NULL);
+        vkDestroyBuffer(g_device, vk_buffer, NULL);
+        return NULL;
+    }
+
+    RendererBuffer* buffer = (RendererBuffer*)malloc(sizeof(RendererBuffer));
+    buffer->buffer = vk_buffer;
+    buffer->memory = memory;
+    buffer->size = (VkDeviceSize)info->size;
+    buffer->mapped = mapped;
+
+    if (info->initial_data) {
+        memcpy(buffer->mapped, info->initial_data, info->size);
+    }
+    return buffer;
+}
+
+static void vulkan_destroy_buffer(RendererBuffer* buffer) {
+    if (!buffer) return;
+    /* The caller must make sure the GPU is no longer using this buffer (wait_idle,
+       or know the frames using it have completed) -- see renderer.h. */
+    vkUnmapMemory(g_device, buffer->memory);
+    vkDestroyBuffer(g_device, buffer->buffer, NULL);
+    vkFreeMemory(g_device, buffer->memory, NULL);
+    free(buffer);
+}
+
 static void vulkan_update_buffer(RendererBuffer* buffer, const void* data, size_t size, size_t offset) {
-    (void)buffer; (void)data; (void)size; (void)offset;
+    if (!buffer || !data || size == 0) return;
+    /* Written to avoid overflow: compare against the remaining space rather
+       than computing offset + size. */
+    if ((VkDeviceSize)offset > buffer->size || (VkDeviceSize)size > buffer->size - (VkDeviceSize)offset) {
+        fprintf(stderr, "[vulkan] update_buffer: range (offset %zu, size %zu) exceeds buffer size %llu -- ignored.\n",
+                offset, size, (unsigned long long)buffer->size);
+        return;
+    }
+    memcpy((unsigned char*)buffer->mapped + offset, data, size);
 }
 
 /* ---------- RendererAPI: shader modules ---------- */
@@ -1357,7 +1485,9 @@ static void vulkan_cmd_bind_pipeline(RendererCommandList* cmd, RendererPipeline*
     vkCmdBindPipeline(cmd->buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
 }
 static void vulkan_cmd_bind_vertex_buffer(RendererCommandList* cmd, RendererBuffer* buffer) {
-    (void)cmd; (void)buffer;
+    if (!cmd || !buffer) return;
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(cmd->buffer, 0, 1, &buffer->buffer, &offset); /* binding slot 0 */
 }
 static void vulkan_cmd_bind_index_buffer(RendererCommandList* cmd, RendererBuffer* buffer) {
     (void)cmd; (void)buffer;

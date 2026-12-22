@@ -119,7 +119,20 @@ typedef struct RendererAPI {
     void             (*destroy_surface)(RendererSurface* surface);
     void             (*resize_surface)(RendererSurface* surface, int width, int height);
 
-    /* --- resources --- */
+    /* --- resources ---
+       BUFFER LIFETIME RULES (the GPU runs asynchronously from the CPU, so
+       a buffer can still be in use after the call that drew with it):
+         - destroy_buffer: the GPU must be finished with the buffer first.
+           Call wait_idle() beforehand, or be certain every frame that used
+           it has completed.
+         - update_buffer: writes straight into memory the GPU may be reading.
+           It is only safe when no in-flight frame uses the buffer: for the
+           initial fill, right after wait_idle(), or for a buffer that is
+           written once and then only read. Data that changes EVERY frame
+           (e.g. per-frame transforms) needs one buffer per frame in flight,
+           which comes later with uniform buffers.
+         - update_buffer with a range outside the buffer is ignored and an
+           error is logged. */
     RendererBuffer* (*create_buffer)(const BufferCreateInfo* info);
     void            (*destroy_buffer)(RendererBuffer* buffer);
     void            (*update_buffer)(RendererBuffer* buffer, const void* data, size_t size, size_t offset);

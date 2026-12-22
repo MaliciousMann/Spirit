@@ -1,22 +1,15 @@
 #version 450
 
+// Per-vertex data, supplied from a vertex buffer. The location numbers must
+// match the `location` values in the VertexAttribute list that the C code
+// passes when creating the pipeline.
+layout(location = 0) in vec2 in_position;
+layout(location = 1) in vec3 in_color;
+
 layout(location = 0) out vec3 frag_color;
 
-// Hardcoded triangle so the pipeline can be tested before vertex buffers
-// exist. Vulkan's clip space has +Y pointing DOWN, so (0, -0.5) is the top.
-vec2 positions[3] = vec2[](
-    vec2( 0.0, -0.5),
-    vec2( 0.5,  0.5),
-    vec2(-0.5,  0.5)
-);
-
-vec3 colors[3] = vec3[](
-    vec3(1.0, 0.0, 0.0),
-    vec3(0.0, 1.0, 0.0),
-    vec3(0.0, 0.0, 1.0)
-);
-
 void main() {
-    gl_Position = vec4(positions[gl_VertexIndex], 0.0, 1.0);
-    frag_color = colors[gl_VertexIndex];
+    // Vulkan's clip space has +Y pointing DOWN, so negative Y is the top.
+    gl_Position = vec4(in_position, 0.0, 1.0);
+    frag_color = in_color;
 }

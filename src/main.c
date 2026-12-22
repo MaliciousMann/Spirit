@@ -1,7 +1,23 @@
 #include "spirit/platform.h"
 #include "spirit/renderer.h"
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+/* One vertex as it is laid out in the vertex buffer. The pipeline's VertexLayout
+   (below) describes this struct to the GPU, so the two must always agree. */
+typedef struct {
+    float position[2]; /* x, y in clip space */
+    float color[3];    /* r, g, b */
+} Vertex;
+
+/* The same triangle that used to be hardcoded in the vertex shader, now supplied
+   from C. Edit these numbers to move or recolor it. */
+static const Vertex g_triangle_vertices[3] = {
+    { {  0.0f, -0.5f }, { 1.0f, 0.0f, 0.0f } }, /* top,          red   */
+    { {  0.5f,  0.5f }, { 0.0f, 1.0f, 0.0f } }, /* bottom right, green */
+    { { -0.5f,  0.5f }, { 0.0f, 0.0f, 1.0f } }, /* bottom left,  blue  */
+};
 
 /* Reads a compiled SPIR-V file through the platform layer and wraps it in a
    shader module. The module keeps its own copy of the code, so the file
@@ -36,6 +52,7 @@ int main(void) {
     PlatformWindow*  window = NULL;
     RendererSurface* surface = NULL;
     RendererPipeline* pipeline = NULL;
+    RendererBuffer*   vertex_buffer = NULL;
 
     if (!renderer) {
         fprintf(stderr, "Vulkan renderer backend is not compiled in\n");
@@ -84,11 +101,21 @@ int main(void) {
         RendererShaderModule* frag = load_shader(platform, renderer, "shaders/triangle.frag.spv", SHADER_STAGE_FRAGMENT);
 
         if (vert && frag) {
+            /* Describes the Vertex struct to the GPU: where each shader input
+               (by location number) reads from within one vertex. */
+            const VertexAttribute attributes[2] = {
+                { .location = 0, .format = VERTEX_FORMAT_FLOAT2, .offset = (uint32_t)offsetof(Vertex, position) },
+                { .location = 1, .format = VERTEX_FORMAT_FLOAT3, .offset = (uint32_t)offsetof(Vertex, color) },
+            };
+
             PipelineCreateInfo pipeline_info = {
                 .vertex_shader = vert,
                 .fragment_shader = frag,
-                /* Empty layout: the triangle's vertices are hardcoded in the shader. */
-                .vertex_layout = { .stride = 0, .attributes = NULL, .attribute_count = 0 },
+                .vertex_layout = {
+                    .stride = (uint32_t)sizeof(Vertex),
+                    .attributes = attributes,
+                    .attribute_count = 2,
+                },
             };
             pipeline = renderer->create_pipeline(&pipeline_info);
         }
@@ -102,6 +129,18 @@ int main(void) {
         goto cleanup;
     }
     printf("Graphics pipeline created successfully.\n");
+
+    BufferCreateInfo vertex_buffer_info = {
+        .usage = BUFFER_USAGE_VERTEX,
+        .size = sizeof(g_triangle_vertices),
+        .initial_data = g_triangle_vertices,
+    };
+    vertex_buffer = renderer->create_buffer(&vertex_buffer_info);
+    if (!vertex_buffer) {
+        fprintf(stderr, "Failed to create vertex buffer\n");
+        goto cleanup;
+    }
+    printf("Vertex buffer created (%zu bytes).\n", sizeof(g_triangle_vertices));
     printf("Window created. Press ESCAPE or close the window to exit.\n");
 
     int last_width = 0, last_height = 0;
@@ -137,7 +176,8 @@ int main(void) {
         }
 
         renderer->cmd_bind_pipeline(cmd, pipeline);
-        renderer->cmd_draw(cmd, 3, 0); /* the triangle's vertices live in the vertex shader */
+        renderer->cmd_bind_vertex_buffer(cmd, vertex_buffer);
+        renderer->cmd_draw(cmd, 3, 0);
         renderer->end_frame(surface, cmd);
 
         /* No sleep here: presenting with vsync (FIFO) blocks until the
@@ -148,7 +188,8 @@ int main(void) {
 
 cleanup:
     if (renderer_ready) {
-        renderer->wait_idle();
+        renderer->wait_idle(); /* the GPU must be done with everything we destroy below */
+        renderer->destroy_buffer(vertex_buffer);
         renderer->destroy_pipeline(pipeline);
         renderer->destroy_surface(surface);
         renderer->shutdown();
