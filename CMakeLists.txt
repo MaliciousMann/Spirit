@@ -45,6 +45,19 @@ if(SPIRIT_RENDERER_D3D12)
 endif()
 
 # ------------------------------------------------------------
+# Math library: vectors and matrices, built once as a static library that
+# the engine and the tests both link against. (The small vector operations
+# are inline in include/spirit/vecmath.h; the matrix code lives in math.c.)
+# ------------------------------------------------------------
+add_library(SpiritMath STATIC src/math/math.c)
+target_include_directories(SpiritMath PUBLIC ${CMAKE_SOURCE_DIR}/include)
+if(UNIX)
+    # sinf/cosf/tanf/sqrtf live in a separate libm on Linux and macOS.
+    # MSVC has them built in, so this is skipped on Windows.
+    target_link_libraries(SpiritMath PUBLIC m)
+endif()
+
+# ------------------------------------------------------------
 # Target
 # ------------------------------------------------------------
 add_executable(Spirit ${SPIRIT_SOURCES})
@@ -55,6 +68,7 @@ target_include_directories(Spirit PRIVATE
 
 target_link_libraries(Spirit PRIVATE
     Vulkan::Vulkan
+    SpiritMath
 )
 
 # ------------------------------------------------------------
@@ -101,4 +115,18 @@ endif()
 
 if(WIN32)
     target_link_libraries(Spirit PRIVATE user32 gdi32)
+endif()
+
+# ------------------------------------------------------------
+# Tests
+# test_math.exe is built next to Spirit.exe and can be run directly, or all
+# tests can be run through CTest ("CMake: Run Tests" in VS Code).
+# ------------------------------------------------------------
+option(SPIRIT_BUILD_TESTS "Build the unit tests" ON)
+if(SPIRIT_BUILD_TESTS)
+    enable_testing()
+
+    add_executable(test_math tests/test_math.c)
+    target_link_libraries(test_math PRIVATE SpiritMath)
+    add_test(NAME math COMMAND test_math)
 endif()
