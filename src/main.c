@@ -1,5 +1,6 @@
 #include "spirit/platform.h"
 #include "spirit/renderer.h"
+#include "spirit/vecmath.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,7 +8,7 @@
 /* One vertex as it is laid out in the vertex buffer. The pipeline's VertexLayout
    (below) describes this struct to the GPU, so the two must always agree. */
 typedef struct {
-    float position[2]; /* x, y in clip space */
+    float position[3]; /* x, y, z in model space: the object's own coordinates */
     float color[3];    /* r, g, b */
 } Vertex;
 
@@ -19,11 +20,14 @@ typedef struct {
        0 ---- 1        triangle A = 0, 1, 2
        |  \   |        triangle B = 2, 3, 0
        3 ---- 2                                                              */
+/* Model space is the object's own coordinate system, Y up like the rest of the
+   engine: a 1 x 1 square centered on the origin, lying flat against the XY plane.
+   The projection matrix handles the screen, so no clip-space tricks are needed here. */
 static const Vertex g_quad_vertices[4] = {
-    { { -0.5f, -0.5f }, { 1.0f, 0.0f, 0.0f } }, /* 0: top left,     red    */
-    { {  0.5f, -0.5f }, { 0.0f, 1.0f, 0.0f } }, /* 1: top right,    green  */
-    { {  0.5f,  0.5f }, { 0.0f, 0.0f, 1.0f } }, /* 2: bottom right, blue   */
-    { { -0.5f,  0.5f }, { 1.0f, 1.0f, 0.0f } }, /* 3: bottom left,  yellow */
+    { { -0.5f,  0.5f, 0.0f }, { 1.0f, 0.0f, 0.0f } }, /* 0: top left,     red    */
+    { {  0.5f,  0.5f, 0.0f }, { 0.0f, 1.0f, 0.0f } }, /* 1: top right,    green  */
+    { {  0.5f, -0.5f, 0.0f }, { 0.0f, 0.0f, 1.0f } }, /* 2: bottom right, blue   */
+    { { -0.5f, -0.5f, 0.0f }, { 1.0f, 1.0f, 0.0f } }, /* 3: bottom left,  yellow */
 };
 
 /* 16-bit indices are enough for any mesh with up to 65,536 vertices. */
@@ -115,7 +119,7 @@ int main(void) {
             /* Describes the Vertex struct to the GPU: where each shader input
                (by location number) reads from within one vertex. */
             const VertexAttribute attributes[2] = {
-                { .location = 0, .format = VERTEX_FORMAT_FLOAT2, .offset = (uint32_t)offsetof(Vertex, position) },
+                { .location = 0, .format = VERTEX_FORMAT_FLOAT3, .offset = (uint32_t)offsetof(Vertex, position) },
                 { .location = 1, .format = VERTEX_FORMAT_FLOAT3, .offset = (uint32_t)offsetof(Vertex, color) },
             };
 
@@ -127,6 +131,8 @@ int main(void) {
                     .attributes = attributes,
                     .attribute_count = 2,
                 },
+                /* One 4x4 matrix (64 bytes) pushed to the vertex shader each frame. */
+                .push_constant_size = (uint32_t)sizeof(Mat4),
             };
             pipeline = renderer->create_pipeline(&pipeline_info);
         }
@@ -198,7 +204,20 @@ int main(void) {
             continue;
         }
 
+        /* Build this frame's model-view-projection matrix. Read right to left:
+           the model spins the quad, the view places the camera, and the
+           projection turns the 3D scene into the window's image. */
+        float seconds = (float)platform->get_time_seconds();
+        float aspect = (height > 0) ? (float)width / (float)height : 1.0f; /* keeps the quad square at any window shape */
+        Mat4 model = mat4_rotate_y(seconds * deg_to_rad(45.0f));           /* 45 degrees per second around the Y axis */
+        Mat4 view = mat4_look_at(vec3_make(0.0f, 0.0f, 3.0f),              /* camera 3 units out along +Z... */
+                                 vec3_make(0.0f, 0.0f, 0.0f),              /* ...looking at the origin... */
+                                 vec3_make(0.0f, 1.0f, 0.0f));             /* ...with +Y as up */
+        Mat4 projection = mat4_perspective(deg_to_rad(60.0f), aspect, 0.1f, 100.0f);
+        Mat4 mvp = mat4_mul(projection, mat4_mul(view, model));
+
         renderer->cmd_bind_pipeline(cmd, pipeline);
+        renderer->cmd_push_constants(cmd, 0, (uint32_t)sizeof(mvp), &mvp);
         renderer->cmd_bind_vertex_buffer(cmd, vertex_buffer);
         renderer->cmd_bind_index_buffer(cmd, index_buffer, 0, INDEX_TYPE_UINT16);
         renderer->cmd_draw_indexed(cmd, 6, 0);

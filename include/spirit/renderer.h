@@ -99,10 +99,20 @@ typedef struct RendererShaderModule RendererShaderModule;
 typedef struct RendererPipeline     RendererPipeline;
 typedef struct RendererCommandList  RendererCommandList;
 
+/* Largest push constant block every backend is guaranteed to support. Vulkan
+   guarantees 128 bytes, and D3D12's equivalent (root constants) comfortably
+   covers it, so staying within this keeps pipelines portable. */
+#define RENDERER_MAX_PUSH_CONSTANT_SIZE 128
+
 typedef struct {
     RendererShaderModule* vertex_shader;
     RendererShaderModule* fragment_shader;
     VertexLayout          vertex_layout;
+
+    /* Size in bytes of the push constant block the shaders declare, or 0 for
+       none. Must be a multiple of 4 and at most RENDERER_MAX_PUSH_CONSTANT_SIZE;
+       create_pipeline fails otherwise. Both shader stages can read it. */
+    uint32_t              push_constant_size;
 } PipelineCreateInfo;
 
 /* ---------- The interface itself ---------- */
@@ -177,6 +187,21 @@ typedef struct RendererAPI {
        begin_frame; nothing here executes immediately. */
     void (*cmd_set_viewport)(RendererCommandList* cmd, float x, float y, float width, float height);
     void (*cmd_bind_pipeline)(RendererCommandList* cmd, RendererPipeline* pipeline);
+
+    /* Writes a small block of data straight into the command stream for shaders
+       to read: the cheapest way to hand them per-draw values such as a
+       model-view-projection matrix. There is no buffer to manage, and no
+       synchronization problem, because the data is copied when the command is
+       recorded rather than read from memory later.
+
+       Applies to the pipeline most recently bound with cmd_bind_pipeline, so
+       call it AFTER binding. `offset` and `size` are in bytes, must be multiples
+       of 4, and must fit inside the push_constant_size that pipeline was created
+       with; anything else is rejected with an error. The values stay in effect
+       for later draws until overwritten, or until a pipeline with a different
+       push constant layout is bound. A Mat4 can be passed as-is: it is already
+       laid out the way shaders expect. */
+    void (*cmd_push_constants)(RendererCommandList* cmd, uint32_t offset, uint32_t size, const void* data);
     void (*cmd_bind_vertex_buffer)(RendererCommandList* cmd, RendererBuffer* buffer);
     /* The index type is supplied when binding, not stored on the buffer: a
        buffer is just bytes, and this call says how to read them. That lets one

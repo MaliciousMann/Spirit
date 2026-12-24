@@ -65,6 +65,12 @@ static const float g_clear_color[4] = { 0.02f, 0.03f, 0.06f, 1.0f };
 
 struct RendererCommandList {
     VkCommandBuffer buffer;
+
+    /* Vulkan's push constant call needs the layout of the pipeline the data is
+       for, but the portable API doesn't expose layouts. So bind_pipeline records
+       them here and cmd_push_constants reads them back. Reset every frame. */
+    VkPipelineLayout bound_layout;
+    uint32_t         bound_push_constant_size;
 };
 
 struct RendererSurface {
@@ -114,7 +120,8 @@ struct RendererShaderModule {
 
 struct RendererPipeline {
     VkPipeline       pipeline;
-    VkPipelineLayout layout; /* empty for now; descriptor set layouts get added with uniform support */
+    VkPipelineLayout layout; /* holds the push constant range; descriptor set layouts get added with uniform/texture support */
+    uint32_t         push_constant_size;
 };
 
 #ifndef NDEBUG
@@ -1164,6 +1171,11 @@ static RendererPipeline* vulkan_create_pipeline(const PipelineCreateInfo* info) 
         fprintf(stderr, "[vulkan] create_pipeline: both a vertex and a fragment shader are required.\n");
         return NULL;
     }
+    if (info->push_constant_size > RENDERER_MAX_PUSH_CONSTANT_SIZE || (info->push_constant_size % 4) != 0) {
+        fprintf(stderr, "[vulkan] create_pipeline: push_constant_size %u is invalid (must be a multiple of 4, at most %d).\n",
+                (unsigned)info->push_constant_size, RENDERER_MAX_PUSH_CONSTANT_SIZE);
+        return NULL;
+    }
 
     /* --- shader stages --- */
     VkPipelineShaderStageCreateInfo stages[2];
@@ -1258,11 +1270,22 @@ static RendererPipeline* vulkan_create_pipeline(const PipelineCreateInfo* info) 
     color_blend.attachmentCount = 1;
     color_blend.pAttachments = &blend_attachment;
 
-    /* Pipeline layout describes the resources (descriptor sets, push
-       constants) shaders can access. This shader needs none yet. */
+    /* Pipeline layout describes the resources (descriptor sets, push constants)
+       shaders can access. Descriptor sets aren't used yet; push constants are one
+       range starting at byte 0, visible to both shader stages so either can read it. */
+    VkPushConstantRange push_range;
+    memset(&push_range, 0, sizeof(push_range));
+    push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    push_range.offset = 0;
+    push_range.size = info->push_constant_size;
+
     VkPipelineLayoutCreateInfo layout_info;
     memset(&layout_info, 0, sizeof(layout_info));
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    if (info->push_constant_size > 0) {
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &push_range;
+    }
 
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     VkResult result = vkCreatePipelineLayout(g_device, &layout_info, NULL, &pipeline_layout);
@@ -1301,6 +1324,7 @@ static RendererPipeline* vulkan_create_pipeline(const PipelineCreateInfo* info) 
     RendererPipeline* pipeline = (RendererPipeline*)malloc(sizeof(RendererPipeline));
     pipeline->pipeline = vk_pipeline;
     pipeline->layout = pipeline_layout;
+    pipeline->push_constant_size = info->push_constant_size;
     return pipeline;
 }
 
@@ -1354,6 +1378,8 @@ static RendererCommandList* vulkan_begin_frame(RendererSurface* rs) {
 
     RendererCommandList* list = &rs->command_lists[frame];
     vkResetCommandBuffer(list->buffer, 0);
+    list->bound_layout = VK_NULL_HANDLE; /* nothing is bound in a freshly reset command buffer */
+    list->bound_push_constant_size = 0;
 
     VkCommandBufferBeginInfo begin_info;
     memset(&begin_info, 0, sizeof(begin_info));
@@ -1485,6 +1511,30 @@ static void vulkan_cmd_set_viewport(RendererCommandList* cmd, float x, float y, 
 static void vulkan_cmd_bind_pipeline(RendererCommandList* cmd, RendererPipeline* pipeline) {
     if (!cmd || !pipeline) return;
     vkCmdBindPipeline(cmd->buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
+    cmd->bound_layout = pipeline->layout;
+    cmd->bound_push_constant_size = pipeline->push_constant_size;
+}
+
+static void vulkan_cmd_push_constants(RendererCommandList* cmd, uint32_t offset, uint32_t size, const void* data) {
+    if (!cmd || !data || size == 0) return;
+    if (cmd->bound_layout == VK_NULL_HANDLE) {
+        fprintf(stderr, "[vulkan] push_constants: no pipeline is bound yet -- bind one first. Ignored.\n");
+        return;
+    }
+    if ((offset % 4) != 0 || (size % 4) != 0) {
+        fprintf(stderr, "[vulkan] push_constants: offset (%u) and size (%u) must be multiples of 4. Ignored.\n",
+                (unsigned)offset, (unsigned)size);
+        return;
+    }
+    /* Written as a subtraction so a huge offset can't overflow the comparison. */
+    if (offset > cmd->bound_push_constant_size || size > cmd->bound_push_constant_size - offset) {
+        fprintf(stderr, "[vulkan] push_constants: range (offset %u, size %u) does not fit the bound pipeline's "
+                        "push constant block (%u bytes). Ignored.\n",
+                (unsigned)offset, (unsigned)size, (unsigned)cmd->bound_push_constant_size);
+        return;
+    }
+    vkCmdPushConstants(cmd->buffer, cmd->bound_layout,
+                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, offset, size, data);
 }
 static void vulkan_cmd_bind_vertex_buffer(RendererCommandList* cmd, RendererBuffer* buffer) {
     if (!cmd || !buffer) return;
@@ -1565,6 +1615,7 @@ static const RendererAPI g_vulkan_api = {
 
     .cmd_set_viewport = vulkan_cmd_set_viewport,
     .cmd_bind_pipeline = vulkan_cmd_bind_pipeline,
+    .cmd_push_constants = vulkan_cmd_push_constants,
     .cmd_bind_vertex_buffer = vulkan_cmd_bind_vertex_buffer,
     .cmd_bind_index_buffer = vulkan_cmd_bind_index_buffer,
     .cmd_draw = vulkan_cmd_draw,
