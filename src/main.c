@@ -12,26 +12,48 @@ typedef struct {
     float color[3];    /* r, g, b */
 } Vertex;
 
-/* A rectangle needs only 4 corners, but the GPU draws triangles, so it takes two
-   of them (6 corners). Rather than repeating the two shared corners in the vertex
-   buffer, the index buffer lists which vertices make up each triangle. Corners are
-   listed once and reused by number:
+/* A unit cube centered on the origin, in model space (the object's own coordinates,
+   Y up like the rest of the engine).
 
-       0 ---- 1        triangle A = 0, 1, 2
-       |  \   |        triangle B = 2, 3, 0
-       3 ---- 2                                                              */
-/* Model space is the object's own coordinate system, Y up like the rest of the
-   engine: a 1 x 1 square centered on the origin, lying flat against the XY plane.
-   The projection matrix handles the screen, so no clip-space tricks are needed here. */
-static const Vertex g_quad_vertices[4] = {
-    { { -0.5f,  0.5f, 0.0f }, { 1.0f, 0.0f, 0.0f } }, /* 0: top left,     red    */
-    { {  0.5f,  0.5f, 0.0f }, { 0.0f, 1.0f, 0.0f } }, /* 1: top right,    green  */
-    { {  0.5f, -0.5f, 0.0f }, { 0.0f, 0.0f, 1.0f } }, /* 2: bottom right, blue   */
-    { { -0.5f, -0.5f, 0.0f }, { 1.0f, 1.0f, 0.0f } }, /* 3: bottom left,  yellow */
+   Why 24 vertices instead of 8? A cube has only 8 corners, but each corner touches
+   three faces, and a vertex carries just one color. Giving every face its own color
+   means each face needs its own 4 vertices. (With lighting later, the same applies
+   to normals: each face points a different way.)
+
+   Each face lists its corners COUNTER-CLOCKWISE as seen from OUTSIDE the cube,
+   starting bottom-left: bottom-left, bottom-right, top-right, top-left. That winding
+   is what lets CULL_MODE_BACK discard the faces turned away from the camera.
+   Opposite faces get complementary colors so they're easy to tell apart. */
+static const Vertex g_cube_vertices[24] = {
+    /* +Z face (front),  red     */
+    { { -0.5f, -0.5f,  0.5f }, { 1.0f, 0.0f, 0.0f } }, { {  0.5f, -0.5f,  0.5f }, { 1.0f, 0.0f, 0.0f } },
+    { {  0.5f,  0.5f,  0.5f }, { 1.0f, 0.0f, 0.0f } }, { { -0.5f,  0.5f,  0.5f }, { 1.0f, 0.0f, 0.0f } },
+    /* -Z face (back),   cyan    */
+    { {  0.5f, -0.5f, -0.5f }, { 0.0f, 1.0f, 1.0f } }, { { -0.5f, -0.5f, -0.5f }, { 0.0f, 1.0f, 1.0f } },
+    { { -0.5f,  0.5f, -0.5f }, { 0.0f, 1.0f, 1.0f } }, { {  0.5f,  0.5f, -0.5f }, { 0.0f, 1.0f, 1.0f } },
+    /* +X face (right),  green   */
+    { {  0.5f, -0.5f,  0.5f }, { 0.0f, 1.0f, 0.0f } }, { {  0.5f, -0.5f, -0.5f }, { 0.0f, 1.0f, 0.0f } },
+    { {  0.5f,  0.5f, -0.5f }, { 0.0f, 1.0f, 0.0f } }, { {  0.5f,  0.5f,  0.5f }, { 0.0f, 1.0f, 0.0f } },
+    /* -X face (left),   magenta */
+    { { -0.5f, -0.5f, -0.5f }, { 1.0f, 0.0f, 1.0f } }, { { -0.5f, -0.5f,  0.5f }, { 1.0f, 0.0f, 1.0f } },
+    { { -0.5f,  0.5f,  0.5f }, { 1.0f, 0.0f, 1.0f } }, { { -0.5f,  0.5f, -0.5f }, { 1.0f, 0.0f, 1.0f } },
+    /* +Y face (top),    blue    */
+    { { -0.5f,  0.5f,  0.5f }, { 0.0f, 0.0f, 1.0f } }, { {  0.5f,  0.5f,  0.5f }, { 0.0f, 0.0f, 1.0f } },
+    { {  0.5f,  0.5f, -0.5f }, { 0.0f, 0.0f, 1.0f } }, { { -0.5f,  0.5f, -0.5f }, { 0.0f, 0.0f, 1.0f } },
+    /* -Y face (bottom), yellow  */
+    { { -0.5f, -0.5f, -0.5f }, { 1.0f, 1.0f, 0.0f } }, { {  0.5f, -0.5f, -0.5f }, { 1.0f, 1.0f, 0.0f } },
+    { {  0.5f, -0.5f,  0.5f }, { 1.0f, 1.0f, 0.0f } }, { { -0.5f, -0.5f,  0.5f }, { 1.0f, 1.0f, 0.0f } },
 };
 
-/* 16-bit indices are enough for any mesh with up to 65,536 vertices. */
-static const uint16_t g_quad_indices[6] = { 0, 1, 2,  2, 3, 0 };
+/* Every face is a quad drawn as two triangles, 0-1-2 and 2-3-0, offset by 4 per face. */
+static const uint16_t g_cube_indices[36] = {
+     0,  1,  2,   2,  3,  0,
+     4,  5,  6,   6,  7,  4,
+     8,  9, 10,  10, 11,  8,
+    12, 13, 14,  14, 15, 12,
+    16, 17, 18,  18, 19, 16,
+    20, 21, 22,  22, 23, 20,
+};
 
 /* Reads a compiled SPIR-V file through the platform layer and wraps it in a
    shader module. The module keeps its own copy of the code, so the file
@@ -133,6 +155,10 @@ int main(void) {
                 },
                 /* One 4x4 matrix (64 bytes) pushed to the vertex shader each frame. */
                 .push_constant_size = (uint32_t)sizeof(Mat4),
+                /* Depth testing makes nearer faces hide farther ones whatever the draw
+                   order; back-face culling skips the faces turned away from the camera. */
+                .depth_mode = DEPTH_MODE_READ_WRITE,
+                .cull_mode = CULL_MODE_BACK,
             };
             pipeline = renderer->create_pipeline(&pipeline_info);
         }
@@ -149,27 +175,27 @@ int main(void) {
 
     BufferCreateInfo vertex_buffer_info = {
         .usage = BUFFER_USAGE_VERTEX,
-        .size = sizeof(g_quad_vertices),
-        .initial_data = g_quad_vertices,
+        .size = sizeof(g_cube_vertices),
+        .initial_data = g_cube_vertices,
     };
     vertex_buffer = renderer->create_buffer(&vertex_buffer_info);
     if (!vertex_buffer) {
         fprintf(stderr, "Failed to create vertex buffer\n");
         goto cleanup;
     }
-    printf("Vertex buffer created (%zu bytes).\n", sizeof(g_quad_vertices));
+    printf("Vertex buffer created (%zu bytes).\n", sizeof(g_cube_vertices));
 
     BufferCreateInfo index_buffer_info = {
         .usage = BUFFER_USAGE_INDEX,
-        .size = sizeof(g_quad_indices),
-        .initial_data = g_quad_indices,
+        .size = sizeof(g_cube_indices),
+        .initial_data = g_cube_indices,
     };
     index_buffer = renderer->create_buffer(&index_buffer_info);
     if (!index_buffer) {
         fprintf(stderr, "Failed to create index buffer\n");
         goto cleanup;
     }
-    printf("Index buffer created (%zu bytes).\n", sizeof(g_quad_indices));
+    printf("Index buffer created (%zu bytes).\n", sizeof(g_cube_indices));
     printf("Window created. Press ESCAPE or close the window to exit.\n");
 
     int last_width = 0, last_height = 0;
@@ -205,12 +231,13 @@ int main(void) {
         }
 
         /* Build this frame's model-view-projection matrix. Read right to left:
-           the model spins the quad, the view places the camera, and the
+           the model spins the cube, the view places the camera, and the
            projection turns the 3D scene into the window's image. */
         float seconds = (float)platform->get_time_seconds();
-        float aspect = (height > 0) ? (float)width / (float)height : 1.0f; /* keeps the quad square at any window shape */
-        Mat4 model = mat4_rotate_y(seconds * deg_to_rad(45.0f));           /* 45 degrees per second around the Y axis */
-        Mat4 view = mat4_look_at(vec3_make(0.0f, 0.0f, 3.0f),              /* camera 3 units out along +Z... */
+        float aspect = (height > 0) ? (float)width / (float)height : 1.0f; /* keeps the cube's proportions at any window shape */
+        Mat4 model = mat4_mul(mat4_rotate_y(seconds * deg_to_rad(40.0f)),  /* spin around Y at 40 degrees per second, */
+                              mat4_rotate_x(seconds * deg_to_rad(25.0f))); /* after tipping around X at 25 (X is applied first) */
+        Mat4 view = mat4_look_at(vec3_make(0.0f, 1.0f, 3.0f),              /* camera 3 units out along +Z, a little above... */
                                  vec3_make(0.0f, 0.0f, 0.0f),              /* ...looking at the origin... */
                                  vec3_make(0.0f, 1.0f, 0.0f));             /* ...with +Y as up */
         Mat4 projection = mat4_perspective(deg_to_rad(60.0f), aspect, 0.1f, 100.0f);
@@ -220,7 +247,7 @@ int main(void) {
         renderer->cmd_push_constants(cmd, 0, (uint32_t)sizeof(mvp), &mvp);
         renderer->cmd_bind_vertex_buffer(cmd, vertex_buffer);
         renderer->cmd_bind_index_buffer(cmd, index_buffer, 0, INDEX_TYPE_UINT16);
-        renderer->cmd_draw_indexed(cmd, 6, 0);
+        renderer->cmd_draw_indexed(cmd, (uint32_t)(sizeof(g_cube_indices) / sizeof(g_cube_indices[0])), 0);
         renderer->end_frame(surface, cmd);
 
         /* No sleep here: presenting with vsync (FIFO) blocks until the

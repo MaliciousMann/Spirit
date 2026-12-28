@@ -42,6 +42,9 @@ static bool              g_device_ready = false;
 static VkRenderPass g_render_pass = VK_NULL_HANDLE;
 static VkFormat     g_render_pass_format = VK_FORMAT_UNDEFINED;
 
+/* Format of every surface's depth buffer, chosen once from what the GPU supports. */
+static VkFormat     g_depth_format = VK_FORMAT_UNDEFINED;
+
 /* One command pool, created on the graphics queue family, that every
    surface allocates its per-frame command buffers from. The engine is
    single-threaded for now; multithreaded recording would need one pool
@@ -85,7 +88,15 @@ struct RendererSurface {
     VkImage*      images;      /* owned by the swapchain, not freed individually */
     VkImageView*  image_views; /* owned by us, must be destroyed individually */
 
-    VkFramebuffer* framebuffers; /* one per swapchain image, wrapping its image view */
+    VkFramebuffer* framebuffers; /* one per swapchain image, wrapping its image view + the depth view */
+
+    /* One depth buffer per surface, shared by every swapchain image: only one
+       frame is being rasterized at a time on the graphics queue, and the render
+       pass's subpass dependency orders consecutive frames' depth work. It must
+       match the swapchain's size, so it is rebuilt whenever the swapchain is. */
+    VkImage        depth_image;
+    VkDeviceMemory depth_memory;
+    VkImageView    depth_view;
 
     /* --- per-frame-in-flight resources (created once per surface) --- */
     RendererCommandList command_lists[MAX_FRAMES_IN_FLIGHT];
@@ -517,6 +528,127 @@ static VkExtent2D choose_extent(const VkSurfaceCapabilitiesKHR* capabilities, in
 
 /* ---------- render pass + framebuffers ---------- */
 
+/* A GPU has several kinds of memory ("memory types"), each with different
+   properties: fast GPU-only memory, memory the CPU can write to, and so on.
+   A buffer's memory requirements list which types it can live in (a bitmask),
+   and we need one of those that also has the properties we want. */
+static bool find_memory_type(uint32_t allowed_types_bitmask, VkMemoryPropertyFlags required, uint32_t* out_index) {
+    VkPhysicalDeviceMemoryProperties props;
+    vkGetPhysicalDeviceMemoryProperties(g_physical_device, &props);
+
+    for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
+        bool allowed = (allowed_types_bitmask & (1u << i)) != 0;
+        bool has_properties = (props.memoryTypes[i].propertyFlags & required) == required;
+        if (allowed && has_properties) {
+            *out_index = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool format_has_stencil(VkFormat format) {
+    return format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+           format == VK_FORMAT_D24_UNORM_S8_UINT ||
+           format == VK_FORMAT_D16_UNORM_S8_UINT;
+}
+
+/* Picks the first depth format, in order of preference, that this GPU can use as a
+   depth attachment. 32-bit float depth is best (most precision, no stencil we don't
+   need); the others are fallbacks, since support for individual depth formats varies. */
+static bool pick_depth_format(void) {
+    const VkFormat candidates[] = { VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT };
+
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        VkFormatProperties props;
+        vkGetPhysicalDeviceFormatProperties(g_physical_device, candidates[i], &props);
+        if (props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+            g_depth_format = candidates[i];
+            return true;
+        }
+    }
+    fprintf(stderr, "[vulkan] No supported depth format found.\n");
+    return false;
+}
+
+/* Creates the depth image, its memory, and a view, all sized to the swapchain. */
+static bool create_depth_resources(RendererSurface* rs) {
+    VkImageCreateInfo image_info;
+    memset(&image_info, 0, sizeof(image_info));
+    image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.extent.width = rs->extent.width;
+    image_info.extent.height = rs->extent.height;
+    image_info.extent.depth = 1;
+    image_info.mipLevels = 1;
+    image_info.arrayLayers = 1;
+    image_info.format = g_depth_format;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    image_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkResult result = vkCreateImage(g_device, &image_info, NULL, &rs->depth_image);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkCreateImage (depth) failed (VkResult = %d)\n", result);
+        rs->depth_image = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkMemoryRequirements requirements;
+    vkGetImageMemoryRequirements(g_device, rs->depth_image, &requirements);
+
+    /* Depth data is only ever touched by the GPU, so ask for its fastest memory. */
+    uint32_t memory_type = 0;
+    if (!find_memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_type) &&
+        !find_memory_type(requirements.memoryTypeBits, 0, &memory_type)) {
+        fprintf(stderr, "[vulkan] No usable memory type for the depth buffer.\n");
+        return false;
+    }
+
+    VkMemoryAllocateInfo alloc_info;
+    memset(&alloc_info, 0, sizeof(alloc_info));
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = requirements.size;
+    alloc_info.memoryTypeIndex = memory_type;
+
+    result = vkAllocateMemory(g_device, &alloc_info, NULL, &rs->depth_memory);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkAllocateMemory (depth) failed (VkResult = %d)\n", result);
+        rs->depth_memory = VK_NULL_HANDLE;
+        return false;
+    }
+    result = vkBindImageMemory(g_device, rs->depth_image, rs->depth_memory, 0);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkBindImageMemory (depth) failed (VkResult = %d)\n", result);
+        return false;
+    }
+
+    VkImageViewCreateInfo view_info;
+    memset(&view_info, 0, sizeof(view_info));
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = rs->depth_image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = g_depth_format;
+    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (format_has_stencil(g_depth_format)) {
+        view_info.subresourceRange.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    view_info.subresourceRange.baseMipLevel = 0;
+    view_info.subresourceRange.levelCount = 1;
+    view_info.subresourceRange.baseArrayLayer = 0;
+    view_info.subresourceRange.layerCount = 1;
+
+    result = vkCreateImageView(g_device, &view_info, NULL, &rs->depth_view);
+    if (result != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] vkCreateImageView (depth) failed (VkResult = %d)\n", result);
+        rs->depth_view = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
 static bool ensure_render_pass(VkFormat format) {
     if (g_render_pass != VK_NULL_HANDLE) {
         if (format != g_render_pass_format) {
@@ -538,35 +670,68 @@ static bool ensure_render_pass(VkFormat format) {
     color_attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;  /* contents are cleared anyway */
     color_attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; /* ready for the presentation engine */
 
+    if (!pick_depth_format()) return false;
+
+    /* The depth attachment. Its contents only matter within a frame: cleared to the
+       far plane (1.0) at the start, and not kept afterwards, so DONT_CARE on store
+       lets the GPU skip writing it back to memory. */
+    VkAttachmentDescription depth_attachment;
+    memset(&depth_attachment, 0, sizeof(depth_attachment));
+    depth_attachment.format = g_depth_format;
+    depth_attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depth_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    depth_attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depth_attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    depth_attachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
     VkAttachmentReference color_ref;
     memset(&color_ref, 0, sizeof(color_ref));
     color_ref.attachment = 0; /* index into the attachment array, not a shader location */
     color_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentReference depth_ref;
+    memset(&depth_ref, 0, sizeof(depth_ref));
+    depth_ref.attachment = 1;
+    depth_ref.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
     VkSubpassDescription subpass;
     memset(&subpass, 0, sizeof(subpass));
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &color_ref;
+    subpass.pDepthStencilAttachment = &depth_ref;
 
-    /* Without this, the implicit transition at the start of the pass
-       could happen before the swapchain image is actually acquired.
-       This makes the pass wait until the color-output stage, which is
-       the same stage our image-available semaphore will wait on later. */
+    /* Orders this pass against whatever ran before it.
+       Color: the pass waits until the color-output stage, which is the same stage
+       our image-available semaphore waits on, so the swapchain image is ready first.
+       Depth: unlike the color images, ONE depth buffer is reused by every frame, so
+       this frame's depth clear/test must not start until the previous frame's depth
+       writes are finished. Without the depth stages and access masks here, two frames
+       in flight could read and write the same depth memory at the same time. */
     VkSubpassDependency dependency;
     memset(&dependency, 0, sizeof(dependency));
     dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
     dependency.dstSubpass = 0;
-    dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dependency.srcAccessMask = 0;
-    dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dependency.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+    VkAttachmentDescription attachments[2] = { color_attachment, depth_attachment };
 
     VkRenderPassCreateInfo create_info;
     memset(&create_info, 0, sizeof(create_info));
     create_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    create_info.attachmentCount = 1;
-    create_info.pAttachments = &color_attachment;
+    create_info.attachmentCount = 2;
+    create_info.pAttachments = attachments;
     create_info.subpassCount = 1;
     create_info.pSubpasses = &subpass;
     create_info.dependencyCount = 1;
@@ -590,9 +755,11 @@ static bool create_framebuffers(RendererSurface* rs) {
         VkFramebufferCreateInfo info;
         memset(&info, 0, sizeof(info));
         info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        VkImageView attachments[2] = { rs->image_views[i], rs->depth_view }; /* same order as the render pass */
+
         info.renderPass = g_render_pass;
-        info.attachmentCount = 1;
-        info.pAttachments = &rs->image_views[i];
+        info.attachmentCount = 2;
+        info.pAttachments = attachments;
         info.width = rs->extent.width;
         info.height = rs->extent.height;
         info.layers = 1;
@@ -696,6 +863,7 @@ static bool create_swapchain(RendererSurface* rs, int window_width, int window_h
     }
 
     if (!ensure_render_pass(rs->image_format)) return false;
+    if (!create_depth_resources(rs)) return false;
     if (!create_framebuffers(rs)) return false;
 
     rs->render_finished = (VkSemaphore*)calloc(rs->image_count, sizeof(VkSemaphore));
@@ -711,8 +879,8 @@ static bool create_swapchain(RendererSurface* rs, int window_width, int window_h
 
     rs->needs_recreate = false;
 
-    printf("[vulkan] Swapchain created: %u images, format=%d, extent=%ux%u, %u framebuffers\n",
-           rs->image_count, (int)rs->image_format, rs->extent.width, rs->extent.height, rs->image_count);
+    printf("[vulkan] Swapchain created: %u images, format=%d, extent=%ux%u, %u framebuffers, depth format=%d\n",
+           rs->image_count, (int)rs->image_format, rs->extent.width, rs->extent.height, rs->image_count, (int)g_depth_format);
 
     return true;
 }
@@ -738,6 +906,20 @@ static void destroy_swapchain(RendererSurface* rs) {
         }
         free(rs->framebuffers);
         rs->framebuffers = NULL;
+    }
+
+    /* Depth resources go after the framebuffers that reference the view. */
+    if (rs->depth_view != VK_NULL_HANDLE) {
+        vkDestroyImageView(g_device, rs->depth_view, NULL);
+        rs->depth_view = VK_NULL_HANDLE;
+    }
+    if (rs->depth_image != VK_NULL_HANDLE) {
+        vkDestroyImage(g_device, rs->depth_image, NULL);
+        rs->depth_image = VK_NULL_HANDLE;
+    }
+    if (rs->depth_memory != VK_NULL_HANDLE) {
+        vkFreeMemory(g_device, rs->depth_memory, NULL);
+        rs->depth_memory = VK_NULL_HANDLE;
     }
 
     if (rs->image_views) {
@@ -977,25 +1159,6 @@ static void vulkan_resize_surface(RendererSurface* surface, int width, int heigh
         fprintf(stderr, "[vulkan] Failed to recreate swapchain after resize.\n");
         surface->needs_recreate = true; /* begin_frame keeps returning NULL; the caller can retry */
     }
-}
-
-/* A GPU has several kinds of memory ("memory types"), each with different
-   properties: fast GPU-only memory, memory the CPU can write to, and so on.
-   A buffer's memory requirements list which types it can live in (a bitmask),
-   and we need one of those that also has the properties we want. */
-static bool find_memory_type(uint32_t allowed_types_bitmask, VkMemoryPropertyFlags required, uint32_t* out_index) {
-    VkPhysicalDeviceMemoryProperties props;
-    vkGetPhysicalDeviceMemoryProperties(g_physical_device, &props);
-
-    for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
-        bool allowed = (allowed_types_bitmask & (1u << i)) != 0;
-        bool has_properties = (props.memoryTypes[i].propertyFlags & required) == required;
-        if (allowed && has_properties) {
-            *out_index = i;
-            return true;
-        }
-    }
-    return false;
 }
 
 static RendererBuffer* vulkan_create_buffer(const BufferCreateInfo* info) {
@@ -1247,11 +1410,24 @@ static RendererPipeline* vulkan_create_pipeline(const PipelineCreateInfo* info) 
     rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
     rasterizer.lineWidth = 1.0f;
-    /* Culling is off for now so a winding-order mistake can't make the
-       first triangle silently vanish. We'll turn on back-face culling once
-       meshes with a known winding convention exist. */
-    rasterizer.cullMode = VK_CULL_MODE_NONE;
-    rasterizer.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    switch (info->cull_mode) {
+        case CULL_MODE_BACK:  rasterizer.cullMode = VK_CULL_MODE_BACK_BIT;  break;
+        case CULL_MODE_FRONT: rasterizer.cullMode = VK_CULL_MODE_FRONT_BIT; break;
+        case CULL_MODE_NONE:
+        default:              rasterizer.cullMode = VK_CULL_MODE_NONE;      break;
+    }
+    /* Vulkan judges "counter-clockwise" in framebuffer space, where Y points down, and
+       counts it as it APPEARS on screen. Our projection flips Y so the image is upright,
+       so a face that is counter-clockwise as seen from the camera is counter-clockwise
+       on screen: the usual convention, with no special cases in mesh data. */
+    rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+
+    VkPipelineDepthStencilStateCreateInfo depth_stencil;
+    memset(&depth_stencil, 0, sizeof(depth_stencil));
+    depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depth_stencil.depthTestEnable = (info->depth_mode != DEPTH_MODE_DISABLED) ? VK_TRUE : VK_FALSE;
+    depth_stencil.depthWriteEnable = (info->depth_mode == DEPTH_MODE_READ_WRITE) ? VK_TRUE : VK_FALSE;
+    depth_stencil.depthCompareOp = VK_COMPARE_OP_LESS; /* depth runs 0 (near) to 1 (far): nearer wins */
 
     VkPipelineMultisampleStateCreateInfo multisample;
     memset(&multisample, 0, sizeof(multisample));
@@ -1305,6 +1481,7 @@ static RendererPipeline* vulkan_create_pipeline(const PipelineCreateInfo* info) 
     pipeline_info.pViewportState = &viewport_state;
     pipeline_info.pRasterizationState = &rasterizer;
     pipeline_info.pMultisampleState = &multisample;
+    pipeline_info.pDepthStencilState = &depth_stencil; /* required, since the render pass has a depth attachment */
     pipeline_info.pColorBlendState = &color_blend;
     pipeline_info.pDynamicState = &dynamic_state;
     pipeline_info.layout = pipeline_layout;
@@ -1389,9 +1566,12 @@ static RendererCommandList* vulkan_begin_frame(RendererSurface* rs) {
         return NULL;
     }
 
-    VkClearValue clear;
-    memset(&clear, 0, sizeof(clear));
-    for (int i = 0; i < 4; i++) clear.color.float32[i] = g_clear_color[i];
+    /* One clear value per attachment, in attachment order: color, then depth. */
+    VkClearValue clears[2];
+    memset(clears, 0, sizeof(clears));
+    for (int i = 0; i < 4; i++) clears[0].color.float32[i] = g_clear_color[i];
+    clears[1].depthStencil.depth = 1.0f; /* the far plane: everything drawn is nearer than this */
+    clears[1].depthStencil.stencil = 0;
 
     VkRenderPassBeginInfo pass_info;
     memset(&pass_info, 0, sizeof(pass_info));
@@ -1401,8 +1581,8 @@ static RendererCommandList* vulkan_begin_frame(RendererSurface* rs) {
     pass_info.renderArea.offset.x = 0;
     pass_info.renderArea.offset.y = 0;
     pass_info.renderArea.extent = rs->extent;
-    pass_info.clearValueCount = 1;
-    pass_info.pClearValues = &clear;
+    pass_info.clearValueCount = 2;
+    pass_info.pClearValues = clears;
     vkCmdBeginRenderPass(list->buffer, &pass_info, VK_SUBPASS_CONTENTS_INLINE);
 
     /* Viewport and scissor are dynamic pipeline state, so they must be set

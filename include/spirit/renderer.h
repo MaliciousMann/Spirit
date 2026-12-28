@@ -99,6 +99,27 @@ typedef struct RendererShaderModule RendererShaderModule;
 typedef struct RendererPipeline     RendererPipeline;
 typedef struct RendererCommandList  RendererCommandList;
 
+/* How a pipeline uses the depth buffer. Every surface has one: begin_frame clears
+   it to 1.0 (the far plane) each frame. With depth testing, a pixel is only drawn
+   if it is nearer than whatever was already drawn there, so overlapping objects
+   look right whatever order they are drawn in. */
+typedef enum {
+    DEPTH_MODE_DISABLED = 0, /* ignore the depth buffer: later draws simply cover earlier ones (good for 2D/UI) */
+    DEPTH_MODE_READ_WRITE,   /* test against the depth buffer AND record new depths: normal opaque 3D geometry */
+    DEPTH_MODE_READ_ONLY,    /* test but don't record: for things that must hide behind solid objects yet not hide each other, such as transparent ones */
+} DepthMode;
+
+/* Which triangles to discard before drawing. A triangle is "front facing" when its
+   vertices go COUNTER-CLOCKWISE as seen on screen, which, since the projection keeps
+   the world Y-up, means counter-clockwise as seen from the camera. So list each face's
+   vertices counter-clockwise as seen from OUTSIDE the shape, and CULL_MODE_BACK discards
+   the faces turned away from the camera, which for a closed shape are never visible. */
+typedef enum {
+    CULL_MODE_NONE = 0, /* draw both sides of every triangle */
+    CULL_MODE_BACK,     /* discard triangles facing away from the camera */
+    CULL_MODE_FRONT,    /* discard triangles facing the camera (shows the inside of a shape) */
+} CullMode;
+
 /* Largest push constant block every backend is guaranteed to support. Vulkan
    guarantees 128 bytes, and D3D12's equivalent (root constants) comfortably
    covers it, so staying within this keeps pipelines portable. */
@@ -113,6 +134,9 @@ typedef struct {
        none. Must be a multiple of 4 and at most RENDERER_MAX_PUSH_CONSTANT_SIZE;
        create_pipeline fails otherwise. Both shader stages can read it. */
     uint32_t              push_constant_size;
+
+    DepthMode             depth_mode; /* default (0): DEPTH_MODE_DISABLED */
+    CullMode              cull_mode;  /* default (0): CULL_MODE_NONE */
 } PipelineCreateInfo;
 
 /* ---------- The interface itself ---------- */
@@ -165,7 +189,8 @@ typedef struct RendererAPI {
        begin_frame acquires the next swapchain image and returns a
        command list ready for recording. By the time it returns, the
        surface has already been cleared to the engine's background
-       color and its viewport/scissor cover the whole surface, so
+       color, its depth buffer has been cleared to the far plane (1.0),
+       and its viewport/scissor cover the whole surface, so
        callers only need cmd_set_viewport to draw into a sub-region.
        end_frame submits the recorded commands and presents.
 
