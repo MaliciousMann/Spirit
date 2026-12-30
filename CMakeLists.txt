@@ -45,11 +45,14 @@ if(SPIRIT_RENDERER_D3D12)
 endif()
 
 # ------------------------------------------------------------
-# Math library: vectors and matrices, built once as a static library that
+# Math library: vectors, matrices and the orbit camera, built once as a static library that
 # the engine and the tests both link against. (The small vector operations
 # are inline in include/spirit/vecmath.h; the matrix code lives in math.c.)
 # ------------------------------------------------------------
-add_library(SpiritMath STATIC src/math/math.c)
+add_library(SpiritMath STATIC
+    src/math/math.c
+    src/math/camera.c
+)
 target_include_directories(SpiritMath PUBLIC ${CMAKE_SOURCE_DIR}/include)
 if(UNIX)
     # sinf/cosf/tanf/sqrtf live in a separate libm on Linux and macOS.

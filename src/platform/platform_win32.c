@@ -31,6 +31,7 @@ static bool  g_key_released_this_frame[ENGINE_KEY_COUNT];
 static bool  g_mouse_button_state[ENGINE_MOUSE_BUTTON_COUNT];
 static int   g_mouse_x, g_mouse_y;
 static int   g_mouse_last_x, g_mouse_last_y;
+static bool  g_mouse_position_known = false;
 static float g_scroll_dx, g_scroll_dy;
 
 static LARGE_INTEGER g_perf_freq;
@@ -40,18 +41,65 @@ static const wchar_t* SPIRIT_WNDCLASS = L"SpiritWindowClass";
 
 /* ---------- helpers ---------- */
 
+/* Fails to compile if someone reorders the enum in platform.h: the arithmetic in
+   win32_vk_to_engine_key relies on the letters and digits being contiguous and in order. */
+typedef char engine_key_letters_are_contiguous[(ENGINE_KEY_Z - ENGINE_KEY_A == 25) ? 1 : -1];
+typedef char engine_key_digits_are_contiguous[(ENGINE_KEY_9 - ENGINE_KEY_0 == 9) ? 1 : -1];
+
 static EngineKey win32_vk_to_engine_key(WPARAM vk) {
+    /* Windows uses the ASCII codes for letters and digits as its virtual-key codes. */
+    if (vk >= 'A' && vk <= 'Z') return (EngineKey)(ENGINE_KEY_A + (int)(vk - 'A'));
+    if (vk >= '0' && vk <= '9') return (EngineKey)(ENGINE_KEY_0 + (int)(vk - '0'));
+
     switch (vk) {
-        case 'A': return ENGINE_KEY_A;
-        case 'B': return ENGINE_KEY_B;
-        case 'C': return ENGINE_KEY_C;
-        case 'W': return ENGINE_KEY_W;
-        case 'S': return ENGINE_KEY_S;
-        case 'D': return ENGINE_KEY_D;
-        case VK_SPACE:  return ENGINE_KEY_SPACE;
-        case VK_ESCAPE: return ENGINE_KEY_ESCAPE;
-        default: return ENGINE_KEY_UNKNOWN;
+        case VK_LEFT:    return ENGINE_KEY_LEFT;
+        case VK_RIGHT:   return ENGINE_KEY_RIGHT;
+        case VK_UP:      return ENGINE_KEY_UP;
+        case VK_DOWN:    return ENGINE_KEY_DOWN;
+        case VK_SPACE:   return ENGINE_KEY_SPACE;
+        case VK_ESCAPE:  return ENGINE_KEY_ESCAPE;
+        case VK_TAB:     return ENGINE_KEY_TAB;
+        case VK_RETURN:  return ENGINE_KEY_ENTER;
+        case VK_SHIFT:   return ENGINE_KEY_SHIFT;   /* Windows reports either Shift key as VK_SHIFT */
+        case VK_CONTROL: return ENGINE_KEY_CONTROL;
+        default:         return ENGINE_KEY_UNKNOWN;
     }
+}
+
+static void clear_input_state(void) {
+    memset(g_key_state, 0, sizeof(g_key_state));
+    memset(g_mouse_button_state, 0, sizeof(g_mouse_button_state));
+}
+
+static bool any_mouse_button_down(void) {
+    for (int i = 0; i < ENGINE_MOUSE_BUTTON_COUNT; i++) {
+        if (g_mouse_button_state[i]) return true;
+    }
+    return false;
+}
+
+/* Records the cursor position. The very first position seen also becomes the
+   "previous" one, so the first movement doesn't report a huge jump from (0, 0). */
+static void update_mouse_position(int x, int y) {
+    if (!g_mouse_position_known) {
+        g_mouse_position_known = true;
+        g_mouse_last_x = x;
+        g_mouse_last_y = y;
+    }
+    g_mouse_x = x;
+    g_mouse_y = y;
+}
+
+static void mouse_button_changed(HWND hwnd, EngineMouseButton button, bool down, LPARAM lparam) {
+    update_mouse_position(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+    bool was_dragging = any_mouse_button_down();
+    g_mouse_button_state[button] = down;
+    bool is_dragging = any_mouse_button_down();
+
+    /* Capture the mouse for the length of a drag, so a button released outside the
+       window still reaches us instead of leaving the button stuck down. */
+    if (!was_dragging && is_dragging) SetCapture(hwnd);
+    if (was_dragging && !is_dragging) ReleaseCapture();
 }
 
 static PlatformWindow* find_window_by_hwnd(HWND hwnd) {
@@ -75,6 +123,14 @@ static LRESULT CALLBACK spirit_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
 
         case WM_KILLFOCUS:
             if (g_focused_window == window) g_focused_window = NULL;
+            /* The key-up and button-up events will go to whichever window has focus
+               next, so anything held down now would otherwise stay "down" forever. */
+            clear_input_state();
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            /* Another window took the mouse mid-drag; we won't see the release. */
+            memset(g_mouse_button_state, 0, sizeof(g_mouse_button_state));
             return 0;
 
         case WM_KEYDOWN:
@@ -97,16 +153,17 @@ static LRESULT CALLBACK spirit_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
             return 0;
         }
 
-        case WM_LBUTTONDOWN: g_mouse_button_state[ENGINE_MOUSE_BUTTON_LEFT]   = true;  return 0;
-        case WM_LBUTTONUP:   g_mouse_button_state[ENGINE_MOUSE_BUTTON_LEFT]   = false; return 0;
-        case WM_RBUTTONDOWN: g_mouse_button_state[ENGINE_MOUSE_BUTTON_RIGHT]  = true;  return 0;
-        case WM_RBUTTONUP:   g_mouse_button_state[ENGINE_MOUSE_BUTTON_RIGHT]  = false; return 0;
-        case WM_MBUTTONDOWN: g_mouse_button_state[ENGINE_MOUSE_BUTTON_MIDDLE] = true;  return 0;
-        case WM_MBUTTONUP:   g_mouse_button_state[ENGINE_MOUSE_BUTTON_MIDDLE] = false; return 0;
+        case WM_LBUTTONDOWN: mouse_button_changed(hwnd, ENGINE_MOUSE_BUTTON_LEFT,   true,  lparam); return 0;
+        case WM_LBUTTONUP:   mouse_button_changed(hwnd, ENGINE_MOUSE_BUTTON_LEFT,   false, lparam); return 0;
+        case WM_RBUTTONDOWN: mouse_button_changed(hwnd, ENGINE_MOUSE_BUTTON_RIGHT,  true,  lparam); return 0;
+        case WM_RBUTTONUP:   mouse_button_changed(hwnd, ENGINE_MOUSE_BUTTON_RIGHT,  false, lparam); return 0;
+        case WM_MBUTTONDOWN: mouse_button_changed(hwnd, ENGINE_MOUSE_BUTTON_MIDDLE, true,  lparam); return 0;
+        case WM_MBUTTONUP:   mouse_button_changed(hwnd, ENGINE_MOUSE_BUTTON_MIDDLE, false, lparam); return 0;
 
         case WM_MOUSEMOVE:
-            g_mouse_x = GET_X_LPARAM(lparam);
-            g_mouse_y = GET_Y_LPARAM(lparam);
+            /* GET_X_LPARAM/GET_Y_LPARAM are signed: while a drag is captured, the cursor
+               can be left of or above the window, giving negative coordinates. */
+            update_mouse_position(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
             return 0;
 
         case WM_MOUSEWHEEL:
@@ -319,8 +376,7 @@ static bool win32_is_key_released_this_frame(EngineKey key){ return g_key_releas
 static bool win32_is_mouse_button_down(EngineMouseButton b){ return g_mouse_button_state[b]; }
 
 static void win32_get_mouse_position(const PlatformWindow* window, int* out_x, int* out_y) {
-    POINT pt = { g_mouse_x, g_mouse_y };
-    if (window) ClientToScreen(window->hwnd, &pt); /* not used yet, screen coords tracked globally for now */
+    (void)window; /* one cursor and one set of window-relative coordinates for now; per-window tracking comes with multi-window input */
     if (out_x) *out_x = g_mouse_x;
     if (out_y) *out_y = g_mouse_y;
 }

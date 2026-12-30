@@ -120,6 +120,15 @@ typedef enum {
     CULL_MODE_FRONT,    /* discard triangles facing the camera (shows the inside of a shape) */
 } CullMode;
 
+/* Whether triangles are filled in or drawn as outlines. Wireframe shows the actual
+   triangles a mesh is made of, which makes it the best tool for seeing what culling
+   and depth testing are doing: with back-face culling on, only the edges of the
+   triangles facing the camera appear. Culling still applies in wireframe. */
+typedef enum {
+    FILL_MODE_SOLID = 0,
+    FILL_MODE_WIREFRAME, /* create_pipeline fails (returns NULL) if the GPU can't draw lines this way; near-universal on desktop */
+} FillMode;
+
 /* Largest push constant block every backend is guaranteed to support. Vulkan
    guarantees 128 bytes, and D3D12's equivalent (root constants) comfortably
    covers it, so staying within this keeps pipelines portable. */
@@ -137,6 +146,7 @@ typedef struct {
 
     DepthMode             depth_mode; /* default (0): DEPTH_MODE_DISABLED */
     CullMode              cull_mode;  /* default (0): CULL_MODE_NONE */
+    FillMode              fill_mode;  /* default (0): FILL_MODE_SOLID */
 } PipelineCreateInfo;
 
 /* ---------- The interface itself ---------- */

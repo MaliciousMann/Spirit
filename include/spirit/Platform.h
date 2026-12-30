@@ -28,12 +28,21 @@
 
 /* ---------- Supporting types ---------- */
 
+/* Keys the engine can read. The letters and the digits are each kept in order and
+   with nothing between them, so a platform layer can turn an OS key code into one of
+   these with simple arithmetic (ENGINE_KEY_A + (code - 'A')). Add new keys at the end
+   of a group, or before ENGINE_KEY_COUNT, and keep that ordering. */
 typedef enum {
     ENGINE_KEY_UNKNOWN = 0,
-    ENGINE_KEY_A, ENGINE_KEY_B, ENGINE_KEY_C, /* ... fill out full alphabet/keys later */
-    ENGINE_KEY_W, ENGINE_KEY_S, ENGINE_KEY_D,
-    ENGINE_KEY_SPACE,
-    ENGINE_KEY_ESCAPE,
+    ENGINE_KEY_A, ENGINE_KEY_B, ENGINE_KEY_C, ENGINE_KEY_D, ENGINE_KEY_E, ENGINE_KEY_F, ENGINE_KEY_G,
+    ENGINE_KEY_H, ENGINE_KEY_I, ENGINE_KEY_J, ENGINE_KEY_K, ENGINE_KEY_L, ENGINE_KEY_M, ENGINE_KEY_N,
+    ENGINE_KEY_O, ENGINE_KEY_P, ENGINE_KEY_Q, ENGINE_KEY_R, ENGINE_KEY_S, ENGINE_KEY_T, ENGINE_KEY_U,
+    ENGINE_KEY_V, ENGINE_KEY_W, ENGINE_KEY_X, ENGINE_KEY_Y, ENGINE_KEY_Z,
+    ENGINE_KEY_0, ENGINE_KEY_1, ENGINE_KEY_2, ENGINE_KEY_3, ENGINE_KEY_4,
+    ENGINE_KEY_5, ENGINE_KEY_6, ENGINE_KEY_7, ENGINE_KEY_8, ENGINE_KEY_9,
+    ENGINE_KEY_LEFT, ENGINE_KEY_RIGHT, ENGINE_KEY_UP, ENGINE_KEY_DOWN,
+    ENGINE_KEY_SPACE, ENGINE_KEY_ESCAPE, ENGINE_KEY_TAB, ENGINE_KEY_ENTER,
+    ENGINE_KEY_SHIFT, ENGINE_KEY_CONTROL,
     ENGINE_KEY_COUNT
 } EngineKey;
 
@@ -121,7 +130,16 @@ typedef struct PlatformAPI {
     /* --- mouse input ---
        Position/delta are reported relative to whichever window param
        you pass in (pass get_focused_window() for "the active one",
-       or a specific window if you're doing per-window hit testing). --- */
+       or a specific window if you're doing per-window hit testing).
+
+       Pressing a button starts a "drag": until every button is released, the
+       window keeps receiving the mouse even when the cursor leaves it, so a
+       release outside the window is never missed. Losing focus (for example
+       Alt-Tab) releases every key and button, so nothing is left stuck down.
+
+       get_mouse_delta is the cursor's movement in pixels during the most recent
+       poll_events (+x right, +y down). The first movement ever seen reports 0
+       rather than a jump from an unknown starting position. --- */
     bool  (*is_mouse_button_down)(EngineMouseButton button);
     void  (*get_mouse_position)(const PlatformWindow* window, int* out_x, int* out_y);
     void  (*get_mouse_delta)(int* out_dx, int* out_dy);

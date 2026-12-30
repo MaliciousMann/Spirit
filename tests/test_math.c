@@ -10,6 +10,7 @@
    should fail first. */
 
 #include "spirit/vecmath.h"
+#include "spirit/camera.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -319,6 +320,79 @@ static void test_full_pipeline(void) {
     CHECK(to_ndc(mat4_mul_vec4(mvp, point(0.0f, 0.0f, 0.0f))).y < 0.0f);
 }
 
+static void test_orbit_camera(void) {
+    Vec3 origin = vec3_make(0.0f, 0.0f, 0.0f);
+
+    /* yaw 0, pitch 0: on the +Z side of the target, which is where the first demo camera sat. */
+    OrbitCamera cam = orbit_camera_make(origin, 0.0f, 0.0f, 3.0f);
+    CHECK_VEC3(orbit_camera_position(&cam), 0.0f, 0.0f, 3.0f);
+
+    /* yaw swings toward +X; pitch rises toward +Y; distance is always preserved. */
+    OrbitCamera side = orbit_camera_make(origin, deg_to_rad(90.0f), 0.0f, 3.0f);
+    CHECK_VEC3(orbit_camera_position(&side), 3.0f, 0.0f, 0.0f);
+    OrbitCamera high = orbit_camera_make(origin, 0.0f, deg_to_rad(45.0f), 3.0f);
+    Vec3 hp = orbit_camera_position(&high);
+    CHECK_NEAR(hp.x, 0.0f);
+    CHECK_NEAR(hp.y, 3.0f * sinf(deg_to_rad(45.0f)));
+    CHECK_NEAR(hp.z, 3.0f * cosf(deg_to_rad(45.0f)));
+    OrbitCamera odd = orbit_camera_make(origin, 1.1f, -0.7f, 4.2f);
+    CHECK_NEAR(vec3_length(orbit_camera_position(&odd)), 4.2f);
+
+    /* A target that is not the origin: the camera orbits around it. */
+    OrbitCamera off = orbit_camera_make(vec3_make(5.0f, 1.0f, -2.0f), 0.0f, 0.0f, 3.0f);
+    CHECK_VEC3(orbit_camera_position(&off), 5.0f, 1.0f, 1.0f);
+
+    /* The view matrix puts the camera at the origin and the target straight ahead (-Z). */
+    Mat4 view = orbit_camera_view(&odd);
+    Vec3 eye = orbit_camera_position(&odd);
+    CHECK_VEC4(mat4_mul_vec4(view, vec4_make(eye.x, eye.y, eye.z, 1.0f)), 0.0f, 0.0f, 0.0f, 1.0f);
+    CHECK_VEC4(mat4_mul_vec4(view, point(0.0f, 0.0f, 0.0f)), 0.0f, 0.0f, -4.2f, 1.0f);
+
+    /* From +X looking back at the origin, world +Z is on the camera's LEFT. */
+    Mat4 side_view = orbit_camera_view(&side);
+    CHECK(mat4_mul_vec4(side_view, point(0.0f, 0.0f, 1.0f)).x < 0.0f);
+    CHECK(mat4_mul_vec4(side_view, point(0.0f, 0.0f, -1.0f)).x > 0.0f);
+
+    /* Dragging: the scene follows the cursor. Cursor right -> camera swings toward -X
+       (yaw decreases); cursor down -> camera rises (pitch increases). */
+    OrbitCamera drag = orbit_camera_make(origin, 0.0f, 0.0f, 3.0f);
+    orbit_camera_drag(&drag, 100.0f, 0.0f);
+    CHECK_NEAR(drag.yaw, -100.0f * ORBIT_RADIANS_PER_PIXEL);
+    CHECK(orbit_camera_position(&drag).x < 0.0f);
+    orbit_camera_drag(&drag, 0.0f, 100.0f);
+    CHECK_NEAR(drag.pitch, 100.0f * ORBIT_RADIANS_PER_PIXEL);
+    CHECK(orbit_camera_position(&drag).y > 0.0f);
+
+    /* Pitch stops short of straight up/down, where "up" would be undefined and the
+       view would flip. The view matrix must stay finite right at the limit. */
+    OrbitCamera limit = orbit_camera_make(origin, 0.3f, 0.0f, 3.0f);
+    orbit_camera_drag(&limit, 0.0f, 100000.0f);
+    CHECK_NEAR(limit.pitch, deg_to_rad(ORBIT_MAX_PITCH_DEGREES));
+    orbit_camera_drag(&limit, 0.0f, -1000000.0f);
+    CHECK_NEAR(limit.pitch, -deg_to_rad(ORBIT_MAX_PITCH_DEGREES));
+    Mat4 limit_view = orbit_camera_view(&limit);
+    int all_finite = 1;
+    for (int i = 0; i < 16; i++) all_finite = all_finite && isfinite(limit_view.m[i]);
+    CHECK(all_finite);
+    CHECK(mat4_mul_vec4(limit_view, point(0.0f, 0.0f, 0.0f)).z < 0.0f); /* the target is still in front */
+
+    /* Zoom: a fixed fraction per notch, and clamped to the allowed range. */
+    OrbitCamera zoom = orbit_camera_make(origin, 0.0f, 0.0f, 3.0f);
+    orbit_camera_zoom(&zoom, 1.0f);
+    CHECK_NEAR(zoom.distance, 3.0f * ORBIT_ZOOM_FACTOR);
+    orbit_camera_zoom(&zoom, -1.0f);
+    CHECK_NEAR(zoom.distance, 3.0f);
+    orbit_camera_zoom(&zoom, 1000.0f);
+    CHECK_NEAR(zoom.distance, ORBIT_MIN_DISTANCE);
+    orbit_camera_zoom(&zoom, -1000.0f);
+    CHECK_NEAR(zoom.distance, ORBIT_MAX_DISTANCE);
+
+    /* Out-of-range inputs to orbit_camera_make go through the same limits. */
+    OrbitCamera wild = orbit_camera_make(origin, 0.0f, 5.0f, 9999.0f);
+    CHECK_NEAR(wild.pitch, deg_to_rad(ORBIT_MAX_PITCH_DEGREES));
+    CHECK_NEAR(wild.distance, ORBIT_MAX_DISTANCE);
+}
+
 /* ---------- runner ---------- */
 
 typedef void (*TestFn)(void);
@@ -343,6 +417,7 @@ int main(void) {
     run("ortho",                 test_ortho);
     run("perspective",           test_perspective);
     run("full MVP pipeline",     test_full_pipeline);
+    run("orbit camera",          test_orbit_camera);
 
     printf("\n%d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

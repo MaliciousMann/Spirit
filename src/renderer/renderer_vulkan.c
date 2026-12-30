@@ -42,6 +42,10 @@ static bool              g_device_ready = false;
 static VkRenderPass g_render_pass = VK_NULL_HANDLE;
 static VkFormat     g_render_pass_format = VK_FORMAT_UNDEFINED;
 
+/* Whether the device was created with wireframe drawing enabled. It's an optional
+   Vulkan feature, off unless requested, and requested only if the GPU has it. */
+static bool         g_supports_wireframe = false;
+
 /* Format of every surface's depth buffer, chosen once from what the GPU supports. */
 static VkFormat     g_depth_format = VK_FORMAT_UNDEFINED;
 
@@ -417,8 +421,15 @@ static bool create_logical_device(void) {
         queue_info_count = 2;
     }
 
+    /* Features are off unless asked for. Ask only for ones the GPU actually has,
+       since requesting an unsupported feature makes device creation fail. */
+    VkPhysicalDeviceFeatures supported;
+    vkGetPhysicalDeviceFeatures(g_physical_device, &supported);
+
     VkPhysicalDeviceFeatures features;
-    memset(&features, 0, sizeof(features)); /* no special features required yet */
+    memset(&features, 0, sizeof(features));
+    features.fillModeNonSolid = supported.fillModeNonSolid; /* wireframe */
+    g_supports_wireframe = (supported.fillModeNonSolid == VK_TRUE);
 
     VkDeviceCreateInfo device_create_info;
     memset(&device_create_info, 0, sizeof(device_create_info));
@@ -976,6 +987,7 @@ static void destroy_device_objects(void) {
     }
     vkDestroyDevice(g_device, NULL);
     g_device = VK_NULL_HANDLE;
+    g_supports_wireframe = false;
     g_graphics_queue = VK_NULL_HANDLE;
     g_present_queue = VK_NULL_HANDLE;
 }
@@ -1409,6 +1421,14 @@ static RendererPipeline* vulkan_create_pipeline(const PipelineCreateInfo* info) 
     memset(&rasterizer, 0, sizeof(rasterizer));
     rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+    if (info->fill_mode == FILL_MODE_WIREFRAME) {
+        if (!g_supports_wireframe) {
+            fprintf(stderr, "[vulkan] create_pipeline: this GPU does not support wireframe drawing.\n");
+            free(attributes);
+            return NULL;
+        }
+        rasterizer.polygonMode = VK_POLYGON_MODE_LINE;
+    }
     rasterizer.lineWidth = 1.0f;
     switch (info->cull_mode) {
         case CULL_MODE_BACK:  rasterizer.cullMode = VK_CULL_MODE_BACK_BIT;  break;

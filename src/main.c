@@ -1,6 +1,7 @@
 #include "spirit/platform.h"
 #include "spirit/renderer.h"
 #include "spirit/vecmath.h"
+#include "spirit/camera.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +78,22 @@ static RendererShaderModule* load_shader(const PlatformAPI* platform, const Rend
     return module;
 }
 
+/* ---------- debug view settings ----------
+   Pipelines are immutable once created, so every combination of the settings below is
+   built up front and the one to use is chosen each frame. That's cheap (a dozen
+   small objects) and is how engines typically switch render states at runtime. */
+
+static const CullMode k_cull_modes[3] = { CULL_MODE_BACK, CULL_MODE_NONE, CULL_MODE_FRONT };
+static const char*    k_cull_names[3] = { "back", "none", "front" };
+
+#define ARROW_ORBIT_RADIANS_PER_SECOND 1.5f   /* how fast the arrow keys swing the camera */
+#define SPIN_RADIANS_PER_SECOND        (40.0f * (SPIRIT_PI / 180.0f))
+
+static OrbitCamera default_camera(void) {
+    /* From a little to the side and above, so three faces of the cube are visible. */
+    return orbit_camera_make(vec3_make(0.0f, 0.0f, 0.0f), 0.6f, 0.4f, 3.5f);
+}
+
 int main(void) {
     int exit_code = 1;
 
@@ -87,9 +104,11 @@ int main(void) {
     bool renderer_ready = false;
     PlatformWindow*  window = NULL;
     RendererSurface* surface = NULL;
-    RendererPipeline* pipeline = NULL;
-    RendererBuffer*   vertex_buffer = NULL;
-    RendererBuffer*   index_buffer = NULL;
+    RendererBuffer*  vertex_buffer = NULL;
+    RendererBuffer*  index_buffer = NULL;
+
+    /* One pipeline per combination of [wireframe][depth test][cull mode]. */
+    RendererPipeline* pipelines[2][2][3] = { { { NULL } } };
 
     if (!renderer) {
         fprintf(stderr, "Vulkan renderer backend is not compiled in\n");
@@ -107,7 +126,7 @@ int main(void) {
         .height = 720,
         .x = -1,
         .y = -1,
-        .title = "Spirit Engine - Toolchain Test",
+        .title = "Spirit Engine",
         .resizable = true,
         .start_hidden = false,
     };
@@ -131,8 +150,8 @@ int main(void) {
     }
     printf("Vulkan instance, device, and surface created successfully.\n");
 
-    /* Build the triangle pipeline. The shader modules are only needed while
-       the pipeline is being created, so they are destroyed right after. */
+    /* Build every pipeline variant. The shader modules are only needed while the
+       pipelines are being created, so they are destroyed right after. */
     {
         RendererShaderModule* vert = load_shader(platform, renderer, "shaders/triangle.vert.spv", SHADER_STAGE_VERTEX);
         RendererShaderModule* frag = load_shader(platform, renderer, "shaders/triangle.frag.spv", SHADER_STAGE_FRAGMENT);
@@ -145,33 +164,44 @@ int main(void) {
                 { .location = 1, .format = VERTEX_FORMAT_FLOAT3, .offset = (uint32_t)offsetof(Vertex, color) },
             };
 
-            PipelineCreateInfo pipeline_info = {
-                .vertex_shader = vert,
-                .fragment_shader = frag,
-                .vertex_layout = {
-                    .stride = (uint32_t)sizeof(Vertex),
-                    .attributes = attributes,
-                    .attribute_count = 2,
-                },
-                /* One 4x4 matrix (64 bytes) pushed to the vertex shader each frame. */
-                .push_constant_size = (uint32_t)sizeof(Mat4),
-                /* Depth testing makes nearer faces hide farther ones whatever the draw
-                   order; back-face culling skips the faces turned away from the camera. */
-                .depth_mode = DEPTH_MODE_READ_WRITE,
-                .cull_mode = CULL_MODE_BACK,
-            };
-            pipeline = renderer->create_pipeline(&pipeline_info);
+            for (int fill = 0; fill < 2; fill++) {
+                for (int depth = 0; depth < 2; depth++) {
+                    for (int cull = 0; cull < 3; cull++) {
+                        PipelineCreateInfo pipeline_info = {
+                            .vertex_shader = vert,
+                            .fragment_shader = frag,
+                            .vertex_layout = {
+                                .stride = (uint32_t)sizeof(Vertex),
+                                .attributes = attributes,
+                                .attribute_count = 2,
+                            },
+                            /* One 4x4 matrix (64 bytes) pushed to the vertex shader each frame. */
+                            .push_constant_size = (uint32_t)sizeof(Mat4),
+                            .depth_mode = depth ? DEPTH_MODE_READ_WRITE : DEPTH_MODE_DISABLED,
+                            .cull_mode = k_cull_modes[cull],
+                            .fill_mode = fill ? FILL_MODE_WIREFRAME : FILL_MODE_SOLID,
+                        };
+                        pipelines[fill][depth][cull] = renderer->create_pipeline(&pipeline_info);
+                    }
+                }
+            }
         }
 
         renderer->destroy_shader_module(vert);
         renderer->destroy_shader_module(frag);
     }
 
-    if (!pipeline) {
-        fprintf(stderr, "Failed to create graphics pipeline\n");
-        goto cleanup;
+    /* Solid pipelines are required; wireframe is optional (a GPU may lack it). */
+    for (int depth = 0; depth < 2; depth++) {
+        for (int cull = 0; cull < 3; cull++) {
+            if (!pipelines[0][depth][cull]) {
+                fprintf(stderr, "Failed to create graphics pipeline\n");
+                goto cleanup;
+            }
+        }
     }
-    printf("Graphics pipeline created successfully.\n");
+    bool wireframe_available = (pipelines[1][0][0] != NULL);
+    printf("Graphics pipelines created (%s).\n", wireframe_available ? "solid + wireframe" : "solid only; wireframe unavailable");
 
     BufferCreateInfo vertex_buffer_info = {
         .usage = BUFFER_USAGE_VERTEX,
@@ -196,16 +226,77 @@ int main(void) {
         goto cleanup;
     }
     printf("Index buffer created (%zu bytes).\n", sizeof(g_cube_indices));
+
     printf("Window created. Press ESCAPE or close the window to exit.\n");
+    printf("Controls:\n"
+           "  mouse drag      orbit the camera around the cube\n"
+           "  mouse wheel     zoom\n"
+           "  arrow keys      orbit (camera moves in the arrow's direction)\n"
+           "  R               reset the camera\n"
+           "  Space           start/stop the cube spinning\n"
+           "  C               cycle back-face culling: back / none / front\n"
+           "  Z               toggle depth testing\n"
+           "  F               toggle wireframe\n");
+
+    /* Debug view state. */
+    OrbitCamera camera = default_camera();
+    bool  spin = false;
+    float model_angle = 0.0f; /* accumulates only while spinning, so the cube doesn't jump when toggled */
+    int   cull_index = 0;
+    bool  depth_on = true;
+    bool  wireframe = false;
+    bool  title_dirty = true;
 
     int last_width = 0, last_height = 0;
     platform->get_framebuffer_size(window, &last_width, &last_height);
+    double last_time = platform->get_time_seconds();
 
     while (!platform->window_should_close(window)) {
         platform->poll_events();
 
+        double now = platform->get_time_seconds();
+        float dt = (float)(now - last_time);
+        last_time = now;
+        if (dt > 0.1f) dt = 0.1f; /* a long stall (dragging the window, a breakpoint) shouldn't fling the camera */
+
+        /* ----- input ----- */
         if (platform->is_key_pressed_this_frame(ENGINE_KEY_ESCAPE)) {
             platform->set_window_should_close(window, true);
+        }
+        if (platform->is_key_pressed_this_frame(ENGINE_KEY_C)) { cull_index = (cull_index + 1) % 3; title_dirty = true; }
+        if (platform->is_key_pressed_this_frame(ENGINE_KEY_Z)) { depth_on = !depth_on;              title_dirty = true; }
+        if (platform->is_key_pressed_this_frame(ENGINE_KEY_F)) {
+            if (wireframe_available) { wireframe = !wireframe; title_dirty = true; }
+            else printf("Wireframe is not available on this GPU.\n");
+        }
+        if (platform->is_key_pressed_this_frame(ENGINE_KEY_SPACE)) { spin = !spin; title_dirty = true; }
+        if (platform->is_key_pressed_this_frame(ENGINE_KEY_R))     { camera = default_camera(); }
+
+        if (platform->is_mouse_button_down(ENGINE_MOUSE_BUTTON_LEFT)) {
+            int dx = 0, dy = 0;
+            platform->get_mouse_delta(&dx, &dy);
+            orbit_camera_drag(&camera, (float)dx, (float)dy);
+        }
+        float scroll_x = 0.0f, scroll_y = 0.0f;
+        platform->get_scroll_delta(&scroll_x, &scroll_y);
+        if (scroll_y != 0.0f) orbit_camera_zoom(&camera, scroll_y);
+
+        float arrow_step = ARROW_ORBIT_RADIANS_PER_SECOND * dt;
+        if (platform->is_key_down(ENGINE_KEY_LEFT))  orbit_camera_rotate(&camera, -arrow_step, 0.0f);
+        if (platform->is_key_down(ENGINE_KEY_RIGHT)) orbit_camera_rotate(&camera,  arrow_step, 0.0f);
+        if (platform->is_key_down(ENGINE_KEY_UP))    orbit_camera_rotate(&camera, 0.0f,  arrow_step);
+        if (platform->is_key_down(ENGINE_KEY_DOWN))  orbit_camera_rotate(&camera, 0.0f, -arrow_step);
+
+        if (spin) model_angle += SPIN_RADIANS_PER_SECOND * dt;
+
+        /* The window title doubles as a status line, so no text rendering is needed yet. */
+        if (title_dirty) {
+            char title[160];
+            snprintf(title, sizeof(title), "Spirit Engine | cull: %s | depth test: %s | %s | spin: %s",
+                     k_cull_names[cull_index], depth_on ? "on" : "off",
+                     wireframe ? "wireframe" : "solid", spin ? "on" : "off");
+            if (platform->set_window_title) platform->set_window_title(window, title);
+            title_dirty = false;
         }
 
         /* Keep the swapchain matched to the window. A size of 0x0 means the
@@ -233,17 +324,13 @@ int main(void) {
         /* Build this frame's model-view-projection matrix. Read right to left:
            the model spins the cube, the view places the camera, and the
            projection turns the 3D scene into the window's image. */
-        float seconds = (float)platform->get_time_seconds();
         float aspect = (height > 0) ? (float)width / (float)height : 1.0f; /* keeps the cube's proportions at any window shape */
-        Mat4 model = mat4_mul(mat4_rotate_y(seconds * deg_to_rad(40.0f)),  /* spin around Y at 40 degrees per second, */
-                              mat4_rotate_x(seconds * deg_to_rad(25.0f))); /* after tipping around X at 25 (X is applied first) */
-        Mat4 view = mat4_look_at(vec3_make(0.0f, 1.0f, 3.0f),              /* camera 3 units out along +Z, a little above... */
-                                 vec3_make(0.0f, 0.0f, 0.0f),              /* ...looking at the origin... */
-                                 vec3_make(0.0f, 1.0f, 0.0f));             /* ...with +Y as up */
+        Mat4 model = mat4_mul(mat4_rotate_y(model_angle), mat4_rotate_x(model_angle * 0.625f));
+        Mat4 view = orbit_camera_view(&camera);
         Mat4 projection = mat4_perspective(deg_to_rad(60.0f), aspect, 0.1f, 100.0f);
         Mat4 mvp = mat4_mul(projection, mat4_mul(view, model));
 
-        renderer->cmd_bind_pipeline(cmd, pipeline);
+        renderer->cmd_bind_pipeline(cmd, pipelines[wireframe ? 1 : 0][depth_on ? 1 : 0][cull_index]);
         renderer->cmd_push_constants(cmd, 0, (uint32_t)sizeof(mvp), &mvp);
         renderer->cmd_bind_vertex_buffer(cmd, vertex_buffer);
         renderer->cmd_bind_index_buffer(cmd, index_buffer, 0, INDEX_TYPE_UINT16);
@@ -261,7 +348,10 @@ cleanup:
         renderer->wait_idle(); /* the GPU must be done with everything we destroy below */
         renderer->destroy_buffer(index_buffer);
         renderer->destroy_buffer(vertex_buffer);
-        renderer->destroy_pipeline(pipeline);
+        for (int fill = 0; fill < 2; fill++)
+            for (int depth = 0; depth < 2; depth++)
+                for (int cull = 0; cull < 3; cull++)
+                    renderer->destroy_pipeline(pipelines[fill][depth][cull]);
         renderer->destroy_surface(surface);
         renderer->shutdown();
     }
