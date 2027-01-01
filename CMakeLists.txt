@@ -13,9 +13,15 @@ find_package(Vulkan REQUIRED)
 # ------------------------------------------------------------
 # Source file list
 # ------------------------------------------------------------
+# The engine (loop, input snapshot) and the demo application. The engine code talks to the
+# platform and renderer only through their interface structs, so it has no OS or
+# graphics-API dependencies of its own.
 set(SPIRIT_SOURCES
     src/main.c
     src/engine/engine.c
+    src/engine/input.c
+    src/app/demo.c
+    src/app/demo_state.c
 )
 
 # Platform layer: exactly one implementation compiled in,
@@ -132,4 +138,20 @@ if(SPIRIT_BUILD_TESTS)
     add_executable(test_math tests/test_math.c)
     target_link_libraries(test_math PRIVATE SpiritMath)
     add_test(NAME math COMMAND test_math)
+
+    # The input snapshot, against a fake platform layer.
+    add_executable(test_input tests/test_input.c src/engine/input.c)
+    target_include_directories(test_input PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME input COMMAND test_input)
+
+    # The demo's logic (camera, toggles, spin), with no window or GPU involved.
+    add_executable(test_demo tests/test_demo.c src/app/demo_state.c)
+    target_include_directories(test_demo PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(test_demo PRIVATE SpiritMath)
+    add_test(NAME demo COMMAND test_demo)
+
+    # The engine loop, against fake platform and renderer backends that log every call.
+    add_executable(test_engine tests/test_engine.c src/engine/engine.c src/engine/input.c)
+    target_include_directories(test_engine PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME engine COMMAND test_engine)
 endif()
